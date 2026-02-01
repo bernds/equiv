@@ -29,6 +29,7 @@
 #include <QDebug>
 #include <QRegularExpression>
 #include <QScrollBar>
+#include <QImageReader>
 
 #include "equiv.h"
 #include "colors.h"
@@ -275,30 +276,34 @@ void MainWindow::image_mouse_event (QMouseEvent *e)
 
 void MainWindow::slot_save_as (bool)
 {
-	QSettings settings;
-	QString ipath = settings.value ("paths/images").toString ();
-	QFileDialog dlg (this, tr ("Save image file"), ipath, "PNG (*.png)");
-	int filesel = settings.value ("filesel").toInt ();
-	if (filesel == 0)
-		dlg.setOption (QFileDialog::DontUseNativeDialog);
+	if (m_idx == -1)
+		return;
+
+	auto &entry = m_model.vec[m_idx];
+	img *img = entry.images.get ();
+	Renderer *r = m_renderer;
+	r->mutex.lock ();
+	/* See if the renderer has completed a usable image.  */
+	QPixmap to_save = img->corrected;
+	r->mutex.unlock ();
+	if (to_save.isNull ())
+		return;
+
+	QFileDialog dlg (this, tr ("Save image file"), "PNG (*.png)");
 	dlg.setAcceptMode (QFileDialog::AcceptSave);
 	dlg.setDefaultSuffix (".png");
 	if (!dlg.exec ()) {
 		return;
 	}
-#if 0
+
 	QStringList flist = dlg.selectedFiles ();
-	if (flist.isEmpty ()) {
-		m_paused = false;
-		restart_computation ();
+	if (flist.isEmpty ())
 		return;
-	}
+
 	QString filename = flist[0];
 
-	QImage img = current_fd ().julia ? m_img_julia : m_img_mandel;
-	if (!img.save (filename, "png"))
+	if (!to_save.save (filename, "png"))
 		QMessageBox::warning (this, PACKAGE, tr ("Failed to save image!"));
-#endif
 }
 
 void MainWindow::help_about ()
@@ -339,8 +344,7 @@ void MainWindow::discard_entries ()
 	bool_changer bc (m_inhibit_updates, true);
 
 	m_idx = -1;
-	ui->action_Rename->setEnabled (false);
-	ui->action_Delete->setEnabled (false);
+	enable_file_actions (false);
 	m_next_slide = -1;
 	delete m_img;
 	m_img = nullptr;
@@ -525,15 +529,16 @@ QString MainWindow::load (int idx, bool do_queue)
 			/* We'll load new adjustments, if any, later.  */
 			entry.tweaks = m_no_tweaks;
 		}
-		QPixmap pm;
-		if (!pm.load (path)) {
+		QImageReader reader(path);
+		reader.setAutoTransform (true);
+		QImage img = reader.read();
+		if (img.isNull()) {
 			entry.hash = QString ();
 			return QString ();
 		}
-		int w = pm.width ();
-		int h = pm.height ();
+		int w = img.width ();
+		int h = img.height ();
 		if (w > 2 && h > 2) {
-			QImage img = pm.toImage ();
 			uint64_t ravg = 0;
 			uint64_t gavg = 0;
 			uint64_t bavg = 0;
@@ -571,7 +576,7 @@ QString MainWindow::load (int idx, bool do_queue)
 		f.close ();
 		entry.hash = hash.result ().toBase64 (QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
 		entry.images->mtime = info.lastModified ();
-		entry.images->on_disk = pm;
+		entry.images->on_disk = QPixmap::fromImage (img);
 		load_adjustments (entry);
 		if (do_queue)
 			enqueue_render (idx);
@@ -827,6 +832,13 @@ void MainWindow::add_to_lru (dir_entry &entry)
 	m_lru = &entry;
 }
 
+void MainWindow::enable_file_actions (bool on)
+{
+	ui->action_SaveAs->setEnabled (on);
+	ui->action_Rename->setEnabled (on);
+	ui->action_Delete->setEnabled (on);
+}
+
 bool MainWindow::switch_to (int idx)
 {
 	if (m_idx == idx)
@@ -848,13 +860,13 @@ bool MainWindow::switch_to (int idx)
 	}
 
 	m_idx = idx;
-	ui->action_Rename->setEnabled (idx != -1);
-	ui->action_Delete->setEnabled (idx != -1);
+	enable_file_actions (idx != -1);
 
 	auto &entry = m_model.vec[m_idx];
 	entry.lru_remove ();
 	QString n = load (idx);
 	if (n.isEmpty ()) {
+		enable_file_actions (false);
 		ui->sizeLabel->setText ("");
 		return false;
 	}
@@ -1402,8 +1414,7 @@ MainWindow::MainWindow (const QStringList &files)
 	ui->imageView->setScene (&m_canvas);
 
 	ui->action_ShowMenubar->setChecked (true);
-	ui->action_Rename->setEnabled (false);
-	ui->action_Delete->setEnabled (false);
+	enable_file_actions (false);
 
 	restore_geometry ();
 
@@ -1449,6 +1460,7 @@ MainWindow::MainWindow (const QStringList &files)
 	connect (ui->imageView, &SizeGraphicsView::wheel_event, this, &MainWindow::image_wheel_event);
 
 	ui->action_Rescan->setEnabled (!m_individual_files);
+	connect (ui->action_SaveAs, &QAction::triggered, this, &MainWindow::slot_save_as);
 	connect (ui->action_Rescan, &QAction::triggered, this, &MainWindow::slot_rescan);
 	connect (ui->action_Rename, &QAction::triggered, this, &MainWindow::slot_rename);
 	connect (ui->action_Delete, &QAction::triggered, this, &MainWindow::slot_delete);

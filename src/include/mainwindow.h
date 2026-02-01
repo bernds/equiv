@@ -169,6 +169,7 @@ class MainWindow: public QMainWindow
 	void rotate (int adjust);
 	void mirror (bool vertical);
 
+	void enable_file_actions (bool);
 	void slot_render_complete (int idx, int gen);
 	void slot_save_as (bool);
 	void slot_rescan (bool = false);
