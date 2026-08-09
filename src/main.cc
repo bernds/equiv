@@ -641,6 +641,7 @@ QSize MainWindow::size_for_image (const dir_entry &entry, bool shown)
 			m_img_scale = m_free_scale;
 	} else {
 		QSize sz = ui->imageView->viewport ()->size ();
+		sz *= devicePixelRatio ();
 		QSize scale_sz = sz;
 		if (scale_idx == 1)
 			scale_sz.setHeight (INT_MAX);
@@ -700,6 +701,8 @@ void MainWindow::rescale_current ()
 
 	}
 	QPixmap final_img = preferred;
+//	printf("%f %f\n", (double)final_img.devicePixelRatio(), devicePixelRatio());
+	final_img.setDevicePixelRatio (devicePixelRatio());
 	if (!preferred_good) {
 		final_img = img->on_disk;
 		if (entry.tweaks.rot != 0 || entry.tweaks.mirrored) {
@@ -717,11 +720,14 @@ void MainWindow::rescale_current ()
 	} else {
 		delete m_img;
 		m_img = new QGraphicsPixmapItem (final_img);
+//		m_img->setFlag (QGraphicsItem::ItemIgnoresTransformations, true);
 		m_canvas.addItem (m_img);
 	}
-	m_canvas.setSceneRect (m_canvas.itemsBoundingRect ());
+//	m_canvas.setSceneRect (m_canvas.itemsBoundingRect ());
 	QSize imgsz = final_img.size ();
+	imgsz *= devicePixelRatio ();
 	QSize sz = ui->imageView->viewport ()->size ();
+	sz *= devicePixelRatio ();
 	QSize newsz = sz - imgsz;
 	// printf ("%d %d %d %d -> %d %d\n", sz.width (), sz.height (), imgsz.width (), imgsz.height (), newsz.width (), newsz.height ());
 #if 1
@@ -729,8 +735,9 @@ void MainWindow::rescale_current ()
 		QPoint p (0, 0);
 		QRect sr (p, imgsz);
 		m_img->setPos (p);
-		m_canvas.setSceneRect (sr);
+//		m_canvas.setSceneRect (sr);
 	}
+	m_canvas.setSceneRect (m_canvas.itemsBoundingRect ());
 #else
 	m_img->setScenePos (newsz.width () / 2, newsz.height () / 2);
 #endif
@@ -1557,7 +1564,6 @@ MainWindow::~MainWindow ()
 
 int main (int argc, char **argv)
 {
-	QApplication::setAttribute (Qt::AA_EnableHighDpiScaling);
 	QApplication myapp (argc, argv);
 
 	myapp.setOrganizationName ("bernds");
