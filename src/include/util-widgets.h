@@ -12,20 +12,48 @@
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsSceneContextMenuEvent>
 
-class SizeGraphicsView: public QGraphicsView
+class MyImageView : public QWidget
 {
 	Q_OBJECT
 
+private:
+	QImage m_img;
+
+protected:
+	void paintEvent (QPaintEvent *e) override;
+
+public:
+	MyImageView () : QWidget()
+	{
+	}
+	MyImageView (QWidget *parent) : QWidget (parent)
+	{
+	}
+	void set_image (QImage img)
+	{
+		if (m_img == img)
+		{
+			return;
+		}
+		m_img = img;
+		update();
+	}
+};
+
+class SizeScrollArea : public QScrollArea
+{
+	Q_OBJECT
+
+public:
+	SizeScrollArea (QWidget *w) : QScrollArea (w)
+	{
+	}
 signals:
 	void resized ();
 	void mouse_event (QMouseEvent *);
 	void wheel_event (QWheelEvent *);
 
 protected:
-	void resizeEvent (QResizeEvent *) override
-	{
-		emit resized ();
-	}
 	void mousePressEvent (QMouseEvent *e) override
 	{
 		emit mouse_event (e);
@@ -46,9 +74,12 @@ protected:
 	{
 		emit wheel_event (e);
 	}
-public:
-	SizeGraphicsView (QWidget *parent) : QGraphicsView (parent)
+
+protected:
+	void resizeEvent (QResizeEvent *e) override
 	{
+		emit resized ();
+		QScrollArea::resizeEvent (e);
 	}
 };
 

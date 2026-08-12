@@ -103,8 +103,7 @@ class MainWindow: public QMainWindow
 
 	bool m_individual_files = false;
 
-	QGraphicsScene m_canvas;
-	QGraphicsPixmapItem *m_img {};
+	QImage m_qimg;
 
 	// We have several scaling options: unscaled, fit width, and fit window.
 	// However, "unscaled" is only unscaled by default, it actually allows

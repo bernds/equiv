@@ -30,6 +30,7 @@
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QImageReader>
+#include <QWindow>
 
 #include "equiv.h"
 #include "colors.h"
@@ -222,12 +223,15 @@ void MainWindow::image_wheel_event (QWheelEvent *e)
 
 void MainWindow::pick_wb (QMouseEvent *e)
 {
-	auto pos = e->pos ();
-	auto scene_pos = ui->imageView->mapToScene (pos);
-	int px = scene_pos.x ();
-	int py = scene_pos.y ();
+	QPointF pos = e->pos ();
+	pos = ui->imageView->mapFrom (ui->scrollArea, pos);
+//	printf ("pos: %f, %f", pos.x(), pos.y());
+	pos *= devicePixelRatio();
+	int px = pos.x ();
+	int py = pos.y ();
+//	printf (" map to: %f, %f\n", pos.x(), pos.y());
 
-	QSize sz = m_img->pixmap ().size ();
+	QSize sz = m_qimg.size ();
 	if (px >= 0 && px < sz.width () && py >= 0 && py < sz.height ()) {
 		auto &entry = m_model.vec[m_idx];
 		QImage img = entry.images->on_disk.toImage ();
@@ -245,7 +249,7 @@ void MainWindow::pick_wb (QMouseEvent *e)
 
 void MainWindow::image_mouse_event (QMouseEvent *e)
 {
-	if (m_img == nullptr)
+	if (m_qimg.isNull ())
 		return;
 
 	if (ui->wbPickButton->isChecked ())
@@ -255,13 +259,15 @@ void MainWindow::image_mouse_event (QMouseEvent *e)
 		m_mouse_moving = false;
 		return;
 	}
+	QPointF pos = e->position();
+//	pos *= devicePixelRatio();
 	if (e->type () == QEvent::MouseMove && m_mouse_moving) {
-		int xoff = e->x () - m_mouse_xbase;
-		int yoff = e->y () - m_mouse_ybase;
-		m_mouse_xbase = e->x ();
-		m_mouse_ybase = e->y ();
-		QScrollBar *hsb = ui->imageView->horizontalScrollBar ();
-		QScrollBar *vsb = ui->imageView->verticalScrollBar ();
+		int xoff = pos.x () - m_mouse_xbase;
+		int yoff = pos.y () - m_mouse_ybase;
+		m_mouse_xbase = pos.x ();
+		m_mouse_ybase = pos.y ();
+		QScrollBar *hsb = ui->scrollArea->horizontalScrollBar ();
+		QScrollBar *vsb = ui->scrollArea->verticalScrollBar ();
 		hsb->setValue (hsb->value () - xoff);
 		vsb->setValue (vsb->value () - yoff);
 		return;
@@ -270,8 +276,8 @@ void MainWindow::image_mouse_event (QMouseEvent *e)
 		return;
 
 	m_mouse_moving = true;
-	m_mouse_xbase = e->x ();
-	m_mouse_ybase = e->y ();
+	m_mouse_xbase = pos.x ();
+	m_mouse_ybase = pos.y ();
 }
 
 void MainWindow::slot_save_as (bool)
@@ -346,8 +352,8 @@ void MainWindow::discard_entries ()
 	m_idx = -1;
 	enable_file_actions (false);
 	m_next_slide = -1;
-	delete m_img;
-	m_img = nullptr;
+	m_qimg = QImage();
+	ui->imageView->set_image(QImage());
 	m_slide_timer.stop ();
 	m_resize_timer.stop ();
 	m_sliding = false;
@@ -478,7 +484,7 @@ void MainWindow::slot_render_complete (int idx, int gen)
 	if (gen != m_model_gen)
 		return;
 
-	// printf ("render complete: %d\n", idx);
+//	printf ("render complete: %d\n", idx);
 	m_render_queued = false;
 	prune_lru ();
 	if (idx == m_idx)
@@ -565,7 +571,11 @@ QString MainWindow::load (int idx, bool do_queue)
 			entry.images->border_avgv /= 255;
 		}
 		QFile f (path);
-		f.open (QIODevice::ReadOnly);
+		if (!f.open (QIODevice::ReadOnly))
+		{
+			entry.hash = QString();
+			return QString();
+		}
 		// MD5 is apparently quite bad, but it is supposed to be used to
 		// identify thumbnail files. If we ever want to support thumbnails,
 		// it makes little sense to compute two different hashes for the same file.
@@ -589,12 +599,11 @@ void MainWindow::update_background ()
 {
 	if (m_idx == -1)
 		return;
-
 	auto &entry = m_model.vec[m_idx];
 	img *img = entry.images.get ();
 	if (img == nullptr || img->on_disk.isNull ())
 		return;
-	QSize viewsz = ui->imageView->viewport ()->size ();
+	QSize viewsz = ui->scrollArea->viewport ()->size ();
 	QSize imgsz = img->on_disk.size ();
 	// vx / vy > ix / iy: image is taller, use side entries.
 	double v = imgsz.height () * viewsz.width () > imgsz.width () * viewsz.height () ? img->border_avgv : img->border_avgh;
@@ -615,7 +624,7 @@ void MainWindow::update_background ()
 		  : style == 2 ? QColor ("#808080")
 		  : style == 3 ? QColor ("#c0c0c0")
 		  : QColor (Qt::white));
-	ui->imageView->setBackgroundBrush (c);
+	ui->scrollArea->viewport()->setStyleSheet ("background-color: " + c.name());
 }
 
 QSize MainWindow::size_for_image (const dir_entry &entry, bool shown)
@@ -638,9 +647,9 @@ QSize MainWindow::size_for_image (const dir_entry &entry, bool shown)
 	if (scale_idx == 0) {
 		wanted_sz *= m_free_scale;
 		if (shown)
-			m_img_scale = m_free_scale;
+			m_img_scale = 1.0 / m_free_scale;
 	} else {
-		QSize sz = ui->imageView->viewport ()->size ();
+		QSize sz = ui->scrollArea->viewport()->size ();
 		sz *= devicePixelRatio ();
 		QSize scale_sz = sz;
 		if (scale_idx == 1)
@@ -663,8 +672,8 @@ void MainWindow::rescale_current ()
 	bool do_scale = scale_idx > 0 || m_free_scale != 1;
 
 	auto &entry = m_model.vec[m_idx];
-	img *img = entry.images.get ();
-	if (img->on_disk.isNull ())
+	img *entry_img = entry.images.get ();
+	if (entry_img->on_disk.isNull ())
 		return;
 
 	update_background ();
@@ -673,7 +682,7 @@ void MainWindow::rescale_current ()
 	r->mutex.lock ();
 	/* See if the renderer has completed a usable image. This is verified a bit more
 	   a little further down.  */
-	QPixmap preferred = do_scale ? img->scaled : img->corrected;
+	QPixmap preferred = do_scale ? entry_img->scaled : entry_img->corrected;
 	r->mutex.unlock ();
 
 	// line_terminator lt (stdout);
@@ -704,7 +713,7 @@ void MainWindow::rescale_current ()
 //	printf("%f %f\n", (double)final_img.devicePixelRatio(), devicePixelRatio());
 	final_img.setDevicePixelRatio (devicePixelRatio());
 	if (!preferred_good) {
-		final_img = img->on_disk;
+		final_img = entry_img->on_disk;
 		if (entry.tweaks.rot != 0 || entry.tweaks.mirrored) {
 			QTransform t;
 			t.rotate (entry.tweaks.rot);
@@ -715,46 +724,33 @@ void MainWindow::rescale_current ()
 		if (do_scale)
 			final_img = final_img.scaled (wanted_sz, Qt::KeepAspectRatio, Qt::FastTransformation);
 	}
-	if (m_img && m_img->pixmap ().toImage () == final_img.toImage ()) {
-		// printf ("image good already ");
+	QImage img = final_img.toImage();
+	QSize imgsize = wanted_sz;
+	imgsize /= devicePixelRatio();
+	ui->imageView->resize (imgsize);
+	if (m_qimg == img) {
+//		printf ("image good already ");
 	} else {
-		delete m_img;
-		m_img = new QGraphicsPixmapItem (final_img);
-//		m_img->setFlag (QGraphicsItem::ItemIgnoresTransformations, true);
-		m_canvas.addItem (m_img);
+//		printf ("setting image ");
+		img.setDevicePixelRatio (devicePixelRatio());
+		ui->imageView->set_image (img);
+		m_qimg = img;
 	}
-//	m_canvas.setSceneRect (m_canvas.itemsBoundingRect ());
-	QSize imgsz = final_img.size ();
-	imgsz *= devicePixelRatio ();
-	QSize sz = ui->imageView->viewport ()->size ();
-	sz *= devicePixelRatio ();
-	QSize newsz = sz - imgsz;
-	// printf ("%d %d %d %d -> %d %d\n", sz.width (), sz.height (), imgsz.width (), imgsz.height (), newsz.width (), newsz.height ());
-#if 1
-	if (do_scale) {
-		QPoint p (0, 0);
-		QRect sr (p, imgsz);
-		m_img->setPos (p);
-//		m_canvas.setSceneRect (sr);
-	}
-	m_canvas.setSceneRect (m_canvas.itemsBoundingRect ());
-#else
-	m_img->setScenePos (newsz.width () / 2, newsz.height () / 2);
-#endif
 }
 
 void MainWindow::scale_changed (int idx)
 {
-	Qt::ScrollBarPolicy hpol = idx > 1 ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff;
-	Qt::ScrollBarPolicy vpol = idx > 0 ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff;
+	Qt::ScrollBarPolicy hpol = idx == 0 ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff;
+	Qt::ScrollBarPolicy vpol = idx < 2 ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff;
 	if (idx == 0 && m_free_scale > 1)
 		hpol = vpol = Qt::ScrollBarAsNeeded;
-	ui->imageView->setVerticalScrollBarPolicy (vpol);
-	ui->imageView->setHorizontalScrollBarPolicy (hpol);
+	ui->scrollArea->setVerticalScrollBarPolicy (vpol);
+	ui->scrollArea->setHorizontalScrollBarPolicy (hpol);
 	{
 		bool_changer bc (m_inhibit_updates, true);
 		ui->scaleComboBox->setCurrentIndex (idx);
 	}
+//	printf ("scale changed %d\n", idx);
 	rescale_current ();
 }
 
@@ -885,16 +881,16 @@ bool MainWindow::switch_to (int idx)
 	else if (kib < 10000)
 		ui->sizeLabel->setText (QString::number (kib, 'f', 1) + " KiB");
 	else if (mib < 10000)
-			ui->sizeLabel->setText (QString::number (mib, 'f', 1) + " MiB");
+		ui->sizeLabel->setText (QString::number (mib, 'f', 1) + " MiB");
 	else
 		ui->sizeLabel->setText (QString::number (mib / 1024, 'f', 1) + " GiB");
 
 	update_tweaks_ui (entry);
 	setWindowTitle (QString (PACKAGE) + " (experiment): " + n);
+//	printf ("switch_to\n");
 	rescale_current ();
-
-	QScrollBar *hsb = ui->imageView->horizontalScrollBar ();
-	QScrollBar *vsb = ui->imageView->verticalScrollBar ();
+	QScrollBar *hsb = ui->scrollArea->horizontalScrollBar ();
+	QScrollBar *vsb = ui->scrollArea->verticalScrollBar ();
 	hsb->setValue (0);
 	vsb->setValue (0);
 	return true;
@@ -1368,28 +1364,32 @@ void MainWindow::keyReleaseEvent (QKeyEvent *e)
 void MainWindow::restore_geometry ()
 {
 	QSettings settings;
-	restoreGeometry (settings.value("mainwin/geometry").toByteArray());
-	restoreState (settings.value("mainwin/windowState").toByteArray());
+	restoreState (QByteArray::fromBase64 (settings.value("mainwin/windowState").toByteArray()));
+	restoreGeometry (QByteArray::fromBase64 (settings.value("mainwin/geometry").toByteArray()));
 	if (settings.contains("mainwin/scaleState"))
 		ui->scaleComboBox->setCurrentIndex (settings.value("mainwin/scaleState").toBool () ? 2 : 0);
 	if (settings.contains("mainwin/showmenu"))
+		ui->action_ShowMenubar->setChecked (settings.value("mainwin/showmenu").toBool ());
+	if (settings.contains("mainwin/maximized"))
 		ui->action_ShowMenubar->setChecked (settings.value("mainwin/showmenu").toBool ());
 }
 
 void MainWindow::closeEvent (QCloseEvent *event)
 {
-	setWindowState (Qt::WindowNoState);
 	m_slide_timer.stop ();
 	m_resize_timer.stop ();
 	m_db_timer.stop ();
 	sync_to_db ();
 
 	QSettings settings;
-	settings.setValue ("mainwin/geometry", saveGeometry ());
-	settings.setValue ("mainwin/windowState", saveState ());
+	settings.setValue ("mainwin/geometry", saveGeometry ().toBase64());
+	settings.setValue ("mainwin/windowState", saveState ().toBase64());
 	settings.setValue ("mainwin/showmenu", ui->action_ShowMenubar->isChecked ());
 	settings.setValue ("mainwin/scaleState", ui->scaleComboBox->currentIndex () != 0);
-
+	if (isMaximized())
+	{
+		settings.setValue ("mainwin/maximized", true );
+	}
 	QMainWindow::closeEvent (event);
 }
 
@@ -1418,7 +1418,6 @@ MainWindow::MainWindow (const QStringList &files)
 	: ui (new Ui::MainWindow), m_db (QSqlDatabase::database (PACKAGE))
 {
 	ui->setupUi (this);
-	ui->imageView->setScene (&m_canvas);
 
 	ui->action_ShowMenubar->setChecked (true);
 	enable_file_actions (false);
@@ -1461,10 +1460,10 @@ MainWindow::MainWindow (const QStringList &files)
 	m_db_timer.setInterval (3000);
 	connect (&m_db_timer, &QTimer::timeout, this, &MainWindow::sync_to_db);
 
-	connect (ui->imageView, &SizeGraphicsView::resized, [this] () { m_resize_timer.start (10); });
+	connect (ui->scrollArea, &SizeScrollArea::resized, [this] () { m_resize_timer.start (10); });
 
-	connect (ui->imageView, &SizeGraphicsView::mouse_event, this, &MainWindow::image_mouse_event);
-	connect (ui->imageView, &SizeGraphicsView::wheel_event, this, &MainWindow::image_wheel_event);
+	connect (ui->scrollArea, &SizeScrollArea::mouse_event, this, &MainWindow::image_mouse_event);
+	connect (ui->scrollArea, &SizeScrollArea::wheel_event, this, &MainWindow::image_wheel_event);
 
 	ui->action_Rescan->setEnabled (!m_individual_files);
 	connect (ui->action_SaveAs, &QAction::triggered, this, &MainWindow::slot_save_as);
@@ -1540,6 +1539,8 @@ MainWindow::MainWindow (const QStringList &files)
 		 });
 	connect (ui->scaleComboBox, cic, this, &MainWindow::scale_changed);
 
+	scale_changed (ui->scaleComboBox->currentIndex ());
+
 	QAction *view_first = ui->menu_View->actions().at(0);
 	QAction *fa = ui->filesDock->toggleViewAction ();
 	QAction *ta = ui->toolsDock->toggleViewAction ();
@@ -1591,10 +1592,17 @@ int main (int argc, char **argv)
 		sync.exec ("pragma synchronous=off");
 	}
 	QSettings settings;
-
 	const QStringList args = cmdp.positionalArguments ();
 	auto w = new MainWindow (args);
-	w->show ();
+	bool domax = settings.contains("mainwin/maximized");
+	if (domax)
+	{
+		w->showMaximized ();
+	}
+	else
+	{
+		w->show();
+	}
 	auto retval = myapp.exec ();
 	return retval;
 }
