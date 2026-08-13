@@ -1031,7 +1031,6 @@ void MainWindow::slide_elapsed ()
 	if (!m_sliding)
 		return;
 
-	printf(" elapsed: %d\n", m_next_slide);
 	if (m_next_slide != -1)
 		switch_to (m_next_slide);
 
