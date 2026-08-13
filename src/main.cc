@@ -31,6 +31,7 @@
 #include <QScrollBar>
 #include <QImageReader>
 #include <QWindow>
+#include <QRandomGenerator>
 
 #include "equiv.h"
 #include "colors.h"
@@ -1030,13 +1031,14 @@ void MainWindow::slide_elapsed ()
 	if (!m_sliding)
 		return;
 
+	printf(" elapsed: %d\n", m_next_slide);
 	if (m_next_slide != -1)
 		switch_to (m_next_slide);
 
 	int count = m_model.vec.size () - m_first_file_idx;
 	if (count > 1) {
 		for (int i = 0; i < 20; i++) {
-			int new_idx = m_first_file_idx + rand () % count;
+			int new_idx = m_first_file_idx + QRandomGenerator::global ()->generate () % count;
 			if (!load (new_idx).isEmpty ()) {
 				enqueue_render (new_idx);
 				restart_render ();
@@ -1051,16 +1053,20 @@ void MainWindow::slide_elapsed ()
 
 void MainWindow::start_slideshow (bool)
 {
-	setWindowState (Qt::WindowFullScreen);
+	if (!m_sliding)
+	{
+		m_state_before_slide = windowState ();
+		setWindowState (Qt::WindowFullScreen);
+	}
 	m_sliding = true;
-	srand (time (nullptr));
+	m_slide_timer.stop ();
 	slide_elapsed ();
 }
 
 void MainWindow::stop (bool)
 {
 	m_sliding = false;
-	setWindowState (Qt::WindowNoState);
+	setWindowState (m_state_before_slide);
 	m_slide_timer.stop ();
 }
 

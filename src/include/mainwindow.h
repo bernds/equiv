@@ -126,6 +126,7 @@ class MainWindow: public QMainWindow
 
 	bool m_sliding = false;
 	int m_next_slide = -1;
+	Qt::WindowStates m_state_before_slide{};
 
 	bool m_inhibit_updates = false;
 
