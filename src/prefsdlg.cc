@@ -14,6 +14,7 @@ PrefsDialog::PrefsDialog (QWidget *parent)
 	if (settings.contains ("mainwin/background"))
 		style = settings.value ("mainwin/background").toInt ();
 	ui->bgComboBox->setCurrentIndex (style);
+
 }
 
 void PrefsDialog::accept ()

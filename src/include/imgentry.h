@@ -76,7 +76,7 @@ struct dir_entry
 	dir_entry(QDir d, QString n, bool dir) : dir (std::move (d)), name (std::move (n)), isdir (dir)
 	{
 	}
-	QString path ()
+	QString path () const
 	{
 		return dir.absoluteFilePath (name);
 	}

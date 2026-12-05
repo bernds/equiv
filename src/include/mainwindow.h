@@ -2,6 +2,7 @@
 #define MAINWINDOW_H
 
 #include <cstdio>
+#include <array>
 
 #include <QMainWindow>
 #include <QGraphicsScene>
@@ -13,6 +14,7 @@
 #include <QHash>
 
 #include "imgentry.h"
+#include "util-widgets.h"
 
 // RAII wrapper around temporarily setting m_inhibit_updates in MainWindow
 class bool_changer
@@ -97,7 +99,12 @@ class MainWindow: public QMainWindow
 		int idx;
 		bool changed;
 		bool load;
-		imgq (int i, bool c = false, bool l = false) : idx (i), changed (c), load (l)
+		/* The space this image is destined for, in logical pixels.  Every caller says what
+		   it is: the viewport for the main image, the rect it was fitted into for an extra.
+		   There is no "not given" value here any more -- see size_for_image ().  */
+		QSize avail;
+		imgq (int i, bool c, bool l, const QSize &a)
+			: idx (i), changed (c), load (l), avail (a)
 		{
 		}
 	};
@@ -136,20 +143,61 @@ class MainWindow: public QMainWindow
 	simple_fs_model m_model;
 	int m_model_gen = 0;
 	int m_idx = -1;
+
+	/* Multi-image display.  The main image is always m_idx and keeps the space it would
+	   have had on its own; these are the images fitted beside it, in placement order.
+	   -1 means the slot is empty.
+
+	   m_extra_idx is computed in choose_extras (). In certain conditions, do_layout
+	   may choose to override.  */
+	static const int MAX_SHOWN = 10;
+	static const int MAX_EXTRA = MAX_SHOWN - 1;
+
+	std::array<int, MAX_EXTRA> m_extra_idx;
+	std::array<QImage, MAX_EXTRA> m_extra_img;
+	/* Where slot k was placed, in logical pixels, set by do_layout.  */
+	std::array<QRect, MAX_EXTRA> m_extra_rect;
+
+	bool m_multi_view = false;
+	/* Values of the slideshow progression checkboxes. */
+	bool m_rand_main = true;
+	bool m_rand_extras = true;
+
+	/* Batch layout tuning: a page is dropped when it would come out below MULTI_MIN_PCT
+	   percent of the size the same image would have as the main one, unless it still holds
+	   at least MULTI_NAT_PCT percent of its own on-disk width -- 100 there meaning the test
+	   applies to everything and 0 never.  The gap is between two pages.  There is no setting
+	   for any of them anywhere in the program, so they are simply constants here.  */
+	static constexpr double MULTI_MIN_PCT = 4;
+	static constexpr double MULTI_NAT_PCT = 10;
+	static constexpr int MULTI_GAP = 4;
+
 	int m_first_file_idx = -1;
 	dir_entry *m_lru {};
 	img_tweaks m_copied_tweaks;
 	img_tweaks m_no_tweaks;
 
 	bool m_sliding = false;
-	int m_next_slide = -1;
 	Qt::WindowStates m_state_before_slide{};
+
+	/* A window-state change is in flight.  The WM realises it as more than one geometry --
+	   maximize to fullscreen passes through the restored size -- and laying out for that
+	   intermediate frame only paints a wrongly-sized batch before the right one arrives.
+	   Relayouts are held off until the state settles (see changeEvent), or m_settle_timer
+	   gives up waiting in case the WM never gets there.  */
+	bool m_settling = false;
+	bool m_want_fullscreen = false;
+	QTimer m_settle_timer;
 
 	bool m_inhibit_updates = false;
 
 	bool m_mouse_moving = false;
 	int m_mouse_xbase = 0;
 	int m_mouse_ybase = 0;
+
+	/* Hold off relayouts across a window-state change; see perform_resizes ().  */
+	void wait_for_settled (bool fullscreen);
+	bool state_settled () const;
 
 	void start_threads ();
 	void restore_geometry ();
@@ -210,11 +258,61 @@ class MainWindow: public QMainWindow
 	void files_doubleclick ();
 
 	void restart_render ();
-	void enqueue_render (int, bool changed = false, bool load = false);
+
+	void view_controls_toggled ();
+	/* Grey out what the current mode cannot use: the Tuning dock's controls while several
+	   images are on screen, and the companion options when there is only one.  See its body
+	   for why.  */
+	void update_tweaks_available ();
+	/* Choose the images to show beside the current one, and lay them out.  The only
+	   place that decides this; see m_extra_idx.  */
+	void choose_extras ();
+
+	/* Directory bookkeeping over the files in the current directory.  */
+	bool is_file_at (int idx) const;
+	/* The next file after this one, subdirectories skipped and the end of the list wrapping
+	   round to the first; with only one file that is the index itself.  */
+	int next_file_after (int idx) const;
+	/* Is this image already on screen, as the main one or in a slot?  */
+	bool is_shown (int idx) const;
+	/* Does this slot hold a page that has been laid out?  choose_extras () may claim a
+	   slot that do_layout () never reached -- the batch runs out of room partway -- and
+	   those have no rect.  Asking by name beats comparing against whatever a cleared
+	   QRect happens to hold.  */
+	bool placed_extra (int k) const;
+	/* A random image from the files not already on screen, for a slideshow with
+	   RandomMain; -1 when there are no others.  */
+	int pick_random_main () const;
+	/* Which batch slot, if any, covers this point in the image view's coordinates -- the
+	   hit test behind a double click on an extra.  Returns -1 for none, including the main
+	   image itself, which is already the main one.  */
+	int slot_at (const QPoint &pos) const;
+	void enqueue_render (int idx, bool changed, bool load, const QSize &avail);
 
 	QString load (int idx, bool queue = true);
 	void load_adjustments (dir_entry &);
-	QSize size_for_image (const dir_entry &, bool);
+	QSize size_for_image (const dir_entry &e, bool shown, const QSize &avail);
+	/* What the main image is fitted into when it has no rect of its own.  */
+	QSize viewport_size () const;
+
+	/* One placement computation's output, before any member state is written: slot owners
+	   after skip swaps (-1 empty), one rect per slot (empty = unplaced) and the pixmap each
+	   slot keeps (null on a placed slot = render still owed).  main_rect places the main image
+	   under the same framing as the slots. */
+	struct extra_placement
+	{
+		std::array<int, MAX_EXTRA> order {};
+		std::array<QRect, MAX_EXTRA> rect {};
+		std::array<QImage, MAX_EXTRA> img {};
+		QRect main_rect;
+	};
+
+	extra_placement place_extras (QSize vs, double dpr);
+	void commit_layout (const extra_placement &p);
+	bool render_settings_match (const dir_entry &entry) const;
+	void do_layout ();
+	void rescale_extra (int which);
+	void load_config ();
 	void rescale_current ();
 
 	/* Animated GIF support.  start/stop are called from switch_to and from the two
@@ -242,6 +340,7 @@ class MainWindow: public QMainWindow
 	void help_about ();
 protected:
 	void closeEvent(QCloseEvent *event) override;
+	void changeEvent (QEvent *) override;
 
 public:
 	MainWindow (const QStringList &);

@@ -1,5 +1,7 @@
 #include "util-widgets.h"
 
+#include <QPaintEvent>
+
 void AspectContainer::fix_aspect ()
 {
 	if (m_child == nullptr)
@@ -21,19 +23,17 @@ void AspectContainer::fix_aspect ()
 
 void MyImageView::paintEvent (QPaintEvent *e)
 {
+	Q_UNUSED (e);
 	QPainter painter (this);
-	
-	if (!m_img.isNull())
-	{
-//		printf("%dx%d vs %dx%d\n", m_img.size().width(), m_img.size().height(),
-//		       size().width(), size().height());
-#if 0
-		QRectF target = QRectF (QPoint (0, 0), size());
-		QRectF source = QRectF (QPoint (0, 0), m_img.size());
-		painter.drawImage (target, m_img, source);
-#else
-		QPoint p (0, 0);
-		painter.drawImage (p, m_img);
-#endif
+
+
+	/* The main image is always first, and is drawn at its own position; the extra
+	   images are painted around it.  */
+	for (size_t i = 0; i < m_placed.size (); i++) {
+		auto &p = m_placed[i];
+		if (p.img.isNull ()) {
+			continue;
+		}
+		painter.drawImage (p.rect.topLeft (), p.img);
 	}
 }

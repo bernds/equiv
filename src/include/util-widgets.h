@@ -5,19 +5,42 @@
    base classes.  */
 
 #include <functional>
+#include <vector>
 
 #include <QListView>
+#include <QRect>
 #include <QGraphicsView>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsSceneContextMenuEvent>
+
+/* One image placed at a given position within the view.  */
+
+struct placed_image
+{
+	QImage img;
+	QRect rect;
+};
+
+/* Two placements match only when the pixels and the geometry both do: a tweak or a rotation can
+   leave an image's size untouched while its content differs.  QImage compares pixel data, not
+   just dimensions.  */
+inline bool operator== (const placed_image &a, const placed_image &b)
+{
+	return a.img == b.img && a.rect == b.rect;
+}
+
+/* A widget which paints any number of placed images.  Single-image viewing is just the
+   degenerate case of one placed image at (0, 0); multi-image viewing adds more rects
+   beside it.  Doing this inside one widget rather than using child widgets keeps the
+   scroll area's widget a single thing to size, and avoids a widget per image.  */
 
 class MyImageView : public QWidget
 {
 	Q_OBJECT
 
 private:
-	QImage m_img;
+	std::vector<placed_image> m_placed;
 
 protected:
 	void paintEvent (QPaintEvent *e) override;
@@ -31,13 +54,29 @@ public:
 	}
 	void set_image (QImage img)
 	{
-		if (m_img == img)
-		{
-			return;
-		}
-		m_img = img;
-		update();
+		set_images ({ placed_image { img, QRect (0, 0, img.width (), img.height ()) } });
 	}
+	void set_images (const std::vector<placed_image> &v)
+	{
+		if (v == m_placed)
+			return;
+		m_placed = v;
+		update ();
+	}
+	void clear () { set_images ({}); }
+
+	/* Replace the image in the first placed slot.  Used for animation frame updates.  */
+	void replace_first (const QImage &img)
+	{
+		if (m_placed.empty ())
+			return;
+		if (m_placed[0].img == img)
+			return;
+		m_placed[0].img = img;
+		update ();
+	}
+
+	const std::vector<placed_image> &images () const { return m_placed; }
 };
 
 class SizeScrollArea : public QScrollArea

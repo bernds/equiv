@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstring>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <QCommandLineParser>
 #include <QStandardPaths>
 #include <QMessageBox>
+#include <QApplication>
 #include <QTimer>
 #include <QMouseEvent>
 #include <QDataStream>
@@ -195,18 +197,23 @@ void MainWindow::prune_lru (int leave)
 	}
 	while (*pnext) {
 		dir_entry *e = *pnext;
+		int idx = (int)(e - &m_model.vec[0]);
 		e->lru_remove ();
+		/* Callers should maintain "shown means unlinked", so this shouldn't
+		   happend, but it is conservative.  */
+		if (is_shown (idx))
+			continue;
 		/* Discard images.  */
 		e->images = nullptr;
-		// printf ("Discarded %d: %s\n", (int)(e - &m_model.vec[0]), e->name.toStdString ().c_str ());
 	}
+	/* Drop queued requests for images not on screen and not wanted for
+	   prefetch.  */
 	m_queue.erase (std::remove_if (m_queue.begin (), m_queue.end (),
-				       [&] (auto &elt) -> bool
+				       [this] (auto &elt) -> bool
 				       {
-					       dir_entry &e = m_model.vec[elt.idx];
-					       return e.lru_pprev == nullptr && elt.idx != m_idx;
+					       return !is_shown (elt.idx) && elt.idx != m_idx - 1 && elt.idx != m_idx + 1;
 				       }),
-		    m_queue.end ());
+		       m_queue.end ());
 }
 
 void MainWindow::image_wheel_event (QWheelEvent *e)
@@ -225,13 +232,22 @@ void MainWindow::image_wheel_event (QWheelEvent *e)
 
 void MainWindow::pick_wb (QMouseEvent *e)
 {
-	QPointF pos = e->pos ();
-	pos = ui->imageView->mapFrom (ui->scrollArea, pos);
-//	printf ("pos: %f, %f", pos.x(), pos.y());
+	/* paintEvent draws the main image at its own rect -- centred against the viewport in an
+	   unscaled layout when it is shorter than one -- so a view-space click has to be moved back
+	   into that space, or it samples pixels below what was clicked.  Anything missing the image
+	   picks nothing rather than whatever pixel the uncorrected coordinates would hit. */
+	const auto &placed = ui->imageView->images ();
+	if (placed.empty ())
+		return;
+	QRect rect = placed[0].rect;
+
+	QPointF pos = ui->imageView->mapFrom (ui->scrollArea, e->pos ());
+	if (!rect.contains (pos.toPoint ()))
+		return;
+	pos -= QPointF (rect.topLeft ());
 	pos *= devicePixelRatio();
 	int px = pos.x ();
 	int py = pos.y ();
-//	printf (" map to: %f, %f\n", pos.x(), pos.y());
 
 	QSize sz = m_qimg.size ();
 	if (px >= 0 && px < sz.width () && py >= 0 && py < sz.height ()) {
@@ -249,6 +265,19 @@ void MainWindow::pick_wb (QMouseEvent *e)
 	}
 }
 
+/* Which slot covers pos, which do_layout () put there in the image view's own coordinates.
+   The main image is deliberately not a hit: it is already what a double click should promote.  */
+int MainWindow::slot_at (const QPoint &pos) const
+{
+	if (!m_multi_view)
+		return -1;
+	for (int k = 0; k < MAX_EXTRA; k++) {
+		if (placed_extra (k) && m_extra_rect[k].contains (pos))
+			return m_extra_idx[k];
+	}
+	return -1;
+}
+
 void MainWindow::image_mouse_event (QMouseEvent *e)
 {
 	if (m_qimg.isNull ())
@@ -256,6 +285,17 @@ void MainWindow::image_mouse_event (QMouseEvent *e)
 
 	if (ui->wbPickButton->isChecked ())
 		return pick_wb (e);
+
+	/* Double clicking a page beside the main one promotes it and ends any running show.  */
+	if (e->type () == QEvent::MouseButtonDblClick) {
+		QPoint pos = ui->imageView->mapFrom (ui->scrollArea, e->pos ());
+		int idx = slot_at (pos);
+		if (idx != -1) {
+			stop (true);
+			switch_to (idx);
+		}
+		return;
+	}
 
 	if (e->type () == QEvent::MouseButtonRelease) {
 		m_mouse_moving = false;
@@ -354,7 +394,6 @@ void MainWindow::discard_entries ()
 	m_idx = -1;
 	stop_animation ();
 	enable_file_actions (false);
-	m_next_slide = -1;
 	m_qimg = QImage();
 	ui->imageView->set_image(QImage());
 	m_slide_timer.stop ();
@@ -479,7 +518,7 @@ void MainWindow::restart_render ()
 		m_render_queued = true;
 		bool tweaked = ui->tweaksGroupBox->isChecked ();
 		img_tweaks *tw = tweaked ? &entry.tweaks : &m_no_tweaks;
-		QSize sz = size_for_image (entry, false);
+		QSize sz = size_for_image (entry, false, q.avail);
 		emit signal_render (q.idx, m_model_gen, entry.images.get (), tw, sz.width (), sz.height (),
 				    tweaked);
 		break;
@@ -496,18 +535,25 @@ void MainWindow::slot_render_complete (int idx, int gen)
 	prune_lru ();
 	if (idx == m_idx)
 		rescale_current ();
+	/* An extra image may also have just arrived; bring it in if so.  */
+	for (int k = 0; k < MAX_EXTRA; k++)
+		if (m_extra_idx[k] == idx) {
+			rescale_extra (k);
+			do_layout ();
+		}
 	restart_render ();
 }
 
-void MainWindow::enqueue_render (int idx, bool changed, bool load)
+void MainWindow::enqueue_render (int idx, bool changed, bool load, const QSize &avail)
 {
 	for (auto &q: m_queue)
 		if (q.idx == idx) {
 			q.changed |= changed;
 			q.load |= load;
+			q.avail = avail;
 			return;
 		}
-	m_queue.emplace_back (idx, changed, load);
+	m_queue.emplace_back (idx, changed, load, avail);
 	restart_render ();
 }
 
@@ -596,7 +642,7 @@ QString MainWindow::load (int idx, bool do_queue)
 		entry.images->on_disk = QPixmap::fromImage (img);
 		load_adjustments (entry);
 		if (do_queue)
-			enqueue_render (idx);
+			enqueue_render (idx, false, false, viewport_size ());
 	}
 	m_cur_img_size = info.size ();
 	return entry.name;
@@ -634,35 +680,87 @@ void MainWindow::update_background ()
 	ui->scrollArea->viewport()->setStyleSheet ("background-color: " + c.name());
 }
 
-QSize MainWindow::size_for_image (const dir_entry &entry, bool shown)
+QSize MainWindow::viewport_size () const
 {
-	int scale_idx = ui->scaleComboBox->currentIndex ();
-	bool do_scale = scale_idx > 0 || m_free_scale != 1;
+	return ui->scrollArea->viewport ()->size ();
+}
 
-	img *img = entry.images.get ();
-	if (img->on_disk.isNull ())
+/* Natural pixel size of an entry's source image, rotation applied, without requiring that
+   it has already been decoded.  Images are loaded lazily, so an entry picked as an extra
+   has no img yet; asking the file for its header dimensions is enough to lay it out, and
+   the render thread fills in the pixels afterwards.  Null when there is no readable image
+   at all.  */
+
+static QSize source_size (const dir_entry &e)
+{
+	QSize sz;
+	img *im = e.images.get ();
+	if (im != nullptr && !im->on_disk.isNull ())
+		sz = im->on_disk.size ();
+	else {
+		QImageReader r (e.path ());
+		sz = r.size ();
+	}
+	if (sz.isEmpty ())
 		return QSize ();
+	if (e.tweaks.rot == 90 || e.tweaks.rot == 270)
+		sz.transpose ();
+	return sz;
+}
 
-	update_background ();
-
-	QSize img_sz = img->on_disk.size ();
-	if (entry.tweaks.rot == 90 || entry.tweaks.rot == 270)
-		img_sz.transpose ();
+/* The pure part of size_for_image (): the device-pixel size 'entry' is rendered at, given
+   the display settings as arguments and 'avail', the box it may fill in logical pixels.
+   No side effects on purpose: place_extras () asks the same question to decide whether a
+   cached pixmap is already exactly what this pass would request.  */
+static QSize image_render_size (const dir_entry &entry, int scale_idx, double free_scale,
+				const QSize &avail, double dpr)
+{
+	/* Not img->on_disk.size () here: this is called for entries that have not been decoded
+	   yet, and entry.images is null for those.  */
+	QSize img_sz = source_size (entry);
+	if (img_sz.isEmpty ())
+		return QSize ();
 
 	QSize wanted_sz = img_sz;
 
 	if (scale_idx == 0) {
-		wanted_sz *= m_free_scale;
-		if (shown)
-			m_img_scale = 1.0 / m_free_scale;
+		wanted_sz *= free_scale;
 	} else {
-		QSize sz = ui->scrollArea->viewport()->size ();
-		sz *= devicePixelRatio ();
+		/* Nothing to fit into: the viewport has not been sized yet, or a caller passed a rect that
+		   was never laid out.  Every caller treats an empty answer as "keep what I have", so saying
+		   so here beats scaling to a negative size and yielding a null pixmap with nothing drawn.
+		   avail always says exactly what it means; callers that want the viewport pass
+		   viewport_size ().  */
+		if (avail.width () <= 0 || avail.height () <= 0) {
+			return QSize ();
+		}
+		QSize sz = avail * dpr;
 		QSize scale_sz = sz;
 		if (scale_idx == 1)
 			scale_sz.setHeight (INT_MAX);
 		wanted_sz.scale (scale_sz, Qt::KeepAspectRatio);
-		if (shown) {
+	}
+
+	return wanted_sz;
+}
+
+/* Compute the device-pixel size 'entry' should be drawn at.
+   'avail' is the space we are allowed to fit into, in logical pixels (it is multiplied by
+   the device pixel ratio below, exactly as the viewport size is).  */
+QSize MainWindow::size_for_image (const dir_entry &entry, bool shown, const QSize &avail)
+{
+	int scale_idx = ui->scaleComboBox->currentIndex ();
+
+	update_background ();
+
+	QSize wanted_sz = image_render_size (entry, scale_idx, m_free_scale, avail,
+					     devicePixelRatio ());
+
+	if (shown && !wanted_sz.isEmpty ()) {
+		if (scale_idx == 0) {
+			m_img_scale = 1.0 / m_free_scale;
+		} else {
+			QSize img_sz = source_size (entry);
 			m_img_scale = wanted_sz.width () == 0 ? 1 : (double)img_sz.width () / wanted_sz.width ();
 		}
 	}
@@ -694,25 +792,28 @@ void MainWindow::rescale_current ()
 
 	// line_terminator lt (stdout);
 
-	QSize wanted_sz = size_for_image (entry, true);
+	/* The main image fills the viewport; do_layout () lays it out at (0, 0) at that same
+	   size, so there is only ever one figure to keep in step.  */
+	QSize wanted_sz = size_for_image (entry, true, viewport_size ());
+
+	/* Give up cleanly rather than scaling to an empty target, which yields a null
+	   image and makes do_layout clear the whole view.  */
+	if (wanted_sz.isEmpty ()) {
+		return;
+	}
 
 	bool preferred_good = false;
 	if (!preferred.isNull ()) {
-		QSize existing_sz = preferred.size ();
-		// printf ("found preferred %d x %d", existing_sz.width (), existing_sz.height ());
-		if (entry.tweaks.rot == entry.images->render_rot
-		    && entry.tweaks.mirrored == entry.images->render_mirror
-		    && (!ui->tweaksGroupBox->isChecked ()
-			|| entry.tweaks.cspace_idx == entry.images->linear_cspace_idx)
-		    && ui->tweaksGroupBox->isChecked () == entry.images->render_tweaks
-		    && (!do_scale || wanted_sz == existing_sz))
+		// printf ("found preferred %d x %d", preferred.width (), preferred.height ());
+		if (render_settings_match (entry)
+		    && (!do_scale || wanted_sz == preferred.size ()))
 		{
 			preferred_good = true;
 			// printf ("good picture, no work needed ");
 		}
 		if (!preferred_good) {
 			// printf ("enqueue again ");
-			enqueue_render (m_idx);
+			enqueue_render (m_idx, false, false, viewport_size ());
 		}
 
 	}
@@ -732,22 +833,15 @@ void MainWindow::rescale_current ()
 			final_img = final_img.scaled (wanted_sz, Qt::KeepAspectRatio, Qt::FastTransformation);
 	}
 	QImage img = final_img.toImage();
-	QSize imgsize = wanted_sz;
-	imgsize /= devicePixelRatio();
-	ui->imageView->resize (imgsize);
-	if (m_qimg == img) {
-//		printf ("image good already ");
-	} else {
-//		printf ("setting image ");
-		img.setDevicePixelRatio (devicePixelRatio());
-		ui->imageView->set_image (img);
-		m_qimg = img;
-	}
+	img.setDevicePixelRatio (devicePixelRatio());
+	m_qimg = img;
 	/* The animation frame was scaled against the previous m_qimg.  Redo it at the new
 	   size before laying out, so do_layout sees a frame matching main_sz.  This covers
 	   window resizes, scale-mode changes and the async render completing.  */
 	if (m_movie && !m_anim_frame.isNull ())
 		slot_movie_frame ();
+	/* Positioning, sizing and painting the whole set now happen in one place.  */
+	do_layout ();
 }
 
 /* ---------------- Animated GIFs ----------------
@@ -801,9 +895,15 @@ void MainWindow::start_animation (int idx)
 	/* CacheAll is far cheaper per frame but costs roughly frameCount x w x h x 4 bytes.
 	   A 129-frame 412x303 GIF measured ~64 MB fully cached, which is too much to sit
 	   alongside the LRU, so estimate up front and fall back to decoding per frame.  */
-	QSize fsz = m->currentImage ().size ();
-	qint64 est = (qint64)m->frameCount () * fsz.width () * fsz.height () * 4;
-	m->setCacheMode (est <= 32LL * 1024 * 1024 ? QMovie::CacheAll : QMovie::CacheNone);
+	/* currentImage () returns a null image until start () has run, so sizing the estimate
+	   from it yields 0 and silently selects CacheAll for every GIF - which for a
+	   129-frame 412x303 file is the ~64 MB the probe measured.  Take the frame size from
+	   the header instead, which is available before anything is decoded. */
+	QSize fsz = QImageReader (path).size ();
+	if (fsz.isEmpty ())
+		fsz = QSize (1, 1);
+	double est = (double)m->frameCount () * fsz.width () * fsz.height () * 4;
+	m->setCacheMode (est <= 32.0 * 1024 * 1024 ? QMovie::CacheAll : QMovie::CacheNone);
 
 	/* Deliberately not calling setLoops (): the GIF's own loop count is what we want,
 	   and QMovie honours it.  (loopCount () reports -1 for infinite in Qt6.)  */
@@ -828,7 +928,7 @@ void MainWindow::stop_animation ()
 		m_anim_frame = QImage ();
 		/* Put the poster frame back, or the view keeps showing a stale frame.  */
 		if (m_idx != -1 && !m_qimg.isNull ())
-			ui->imageView->set_image (m_qimg);
+			ui->imageView->replace_first (m_qimg);
 	}
 }
 
@@ -863,8 +963,619 @@ void MainWindow::slot_movie_frame ()
 	f.setDevicePixelRatio (devicePixelRatio ());
 
 	m_anim_frame = f;
-	ui->imageView->set_image (f);
+	ui->imageView->replace_first (f);
 }
+
+/* Does the renderer's stamped record for 'entry' match the display settings now in effect?
+   The stamps describe what produced entry.images->{corrected,scaled}, so a mismatch means
+   cached pixmaps predate a settings change and must not be shown as they are.  Shared by
+   rescale_current () and rescale_extra () -- the same question asked at the same moment of
+   the same object in both.  */
+bool MainWindow::render_settings_match (const dir_entry &entry) const
+{
+	img *im = entry.images.get ();
+	if (im == nullptr)
+		return false;
+	bool tweaks_ui = ui->tweaksGroupBox->isChecked ();
+	return entry.tweaks.rot == im->render_rot
+	    && entry.tweaks.mirrored == im->render_mirror
+	    && (!tweaks_ui || entry.tweaks.cspace_idx == im->linear_cspace_idx)
+	    && tweaks_ui == im->render_tweaks;
+}
+
+/* Fetch and scale the image for extra slot 'which' at the size do_layout gave it.  This is
+   a reduced copy of rescale_current: the extras do not get the unscaled/free-scale path and
+   they never drive the size label or the LRU, so there is much less to do.  */
+
+void MainWindow::rescale_extra (int which)
+{
+	if (m_extra_idx[which] == -1) {
+		m_extra_img[which] = QImage ();
+		return;
+	}
+
+	auto &entry = m_model.vec[m_extra_idx[which]];
+	img *entry_img = entry.images.get ();
+	if (entry_img == nullptr || entry_img->on_disk.isNull ()) {
+		m_extra_img[which] = QImage ();
+		return;
+	}
+
+	/* No test for "has this slot been laid out" here on purpose.  A slot choose_extras ()
+	   claimed but do_layout () never reached has an empty rect, and size_for_image () now
+	   answers a rect it cannot use with an empty QSize -- one place to reason about instead
+	   of a second check that had to know what a cleared QRect holds.  */
+	QSize avail = m_extra_rect[which].size ();
+	QSize wanted = size_for_image (entry, true, avail);
+	if (wanted.isEmpty ()) {
+		m_extra_img[which] = QImage ();
+		return;
+	}
+
+	Renderer *r = m_renderer;
+	QPixmap preferred;
+	{
+		QMutexLocker l (&r->mutex);
+		preferred = entry_img->scaled;
+	}
+
+	QPixmap final_img;
+	if (!preferred.isNull () && preferred.size () == wanted
+	    && render_settings_match (entry)) {
+		final_img = preferred;
+	} else {
+		final_img = entry_img->on_disk;
+		if (entry.tweaks.rot != 0 || entry.tweaks.mirrored) {
+			QTransform t;
+			t.rotate (entry.tweaks.rot);
+			if (entry.tweaks.mirrored)
+				t.scale (-1, 1);
+			final_img = final_img.transformed (t);
+		}
+		final_img = final_img.scaled (wanted, Qt::KeepAspectRatio, Qt::FastTransformation);
+	}
+
+	QImage im = final_img.toImage ();
+	im.setDevicePixelRatio (devicePixelRatio ());
+	m_extra_img[which] = im;
+}
+
+/* =============================================================================
+ * The next section is code to choose which images are shown beside the main one.
+ */
+
+bool MainWindow::is_file_at (int idx) const
+{
+	return m_first_file_idx >= 0 && idx >= m_first_file_idx
+	   && idx < (int)m_model.vec.size () && !m_model.vec[idx].isdir;
+}
+
+/* The next file in browsing order, with the subdirectories skipped and the end of the list
+   wrapping round to the first file.  With only one file that is the file itself.
+
+   This replaces translating between an index and a rank among the files: walking forward one
+   image or taking the run of images after it are both just repeated steps here, so there is no
+   modulo to get wrong at either end of a directory.  */
+int MainWindow::next_file_after (int idx) const
+{
+	int n = (int)m_model.vec.size ();
+	/* At least one step lands on a file -- idx itself is one, and the wrap can only reach the
+   first -- so this cannot spin forever even when directories run to the end of the list.  */
+	idx = idx + 1 >= n ? m_first_file_idx : idx + 1;
+	while (m_model.vec[idx].isdir)
+		idx = idx + 1 >= n ? m_first_file_idx : idx + 1;
+	return idx;
+}
+
+/* Is this image already on screen, either as the main one or in a slot?  A random pick
+   must never return one of these: an image shown twice would leave a hole, because a
+   layout that finds its batch repeating m_idx drops the slot.  */
+bool MainWindow::placed_extra (int k) const
+{
+	return m_extra_idx[k] != -1 && !m_extra_rect[k].isEmpty ();
+}
+
+bool MainWindow::is_shown (int idx) const
+{
+	if (idx == m_idx)
+		return true;
+	for (int k = 0; k < MAX_EXTRA; k++)
+		if (m_extra_idx[k] == idx)
+			return true;
+	return false;
+}
+
+/* A random main image, from the files that are not already on screen.  -1 if there is
+   nothing else to show, which a one-file directory is.  */
+int MainWindow::pick_random_main () const
+{
+	std::vector<int> pool;
+	pool.reserve (m_model.vec.size ());
+	for (size_t i = 0; i < m_model.vec.size (); i++) {
+		if (m_model.vec[i].isdir)
+			continue;
+		int idx = (int)i;
+		if (!is_shown (idx))
+			pool.push_back (idx);
+	}
+	if (pool.empty ()) {
+		/* A full companion batch can cover every file but the main image; a show that
+		   refused to pick from those would stop advancing for good.  Anything already
+		   on screen is fair game as the next main -- choose_extras() redraws the batch
+		   around it in the same breath. */
+		for (size_t i = 0; i < m_model.vec.size (); i++) {
+			if (!m_model.vec[i].isdir && (int)i != m_idx)
+				pool.push_back ((int)i);
+		}
+	}
+	if (pool.empty ())
+		return -1;	/* a single-file directory: nothing else to show */
+	return pool[QRandomGenerator::global ()->bounded ((int)pool.size ())];
+}
+
+/* Choose the images beside the current one and lay them out.
+
+   How they are chosen follows from the modes chosen by the user through two checkboxes.
+
+   A slot keeps its image when it is picked for again, so a re-pick that happens to choose
+   the same batch does not throw away everything on screen; otherwise the cached pixmap is
+   dropped here and do_layout () queues a fresh render at whatever rect this pass gives.
+
+   The batches themselves always come from here, but during random sliding do_layout () may
+   substitute within one: whether an image is too small depends on how much of the spare area
+   is left by the time its slot comes up, and only the layout knows that.  */
+void MainWindow::choose_extras ()
+{
+	int want = m_multi_view ? MAX_EXTRA : 0;
+	std::vector<int> picks;
+
+	if (want > 0 && is_file_at (m_idx)) {
+		if (!m_rand_extras) {
+			/* The run of files after the current one, wrapping at the end.  What is in
+			   the slots now is deliberately not treated as taken: this very window overwrites
+			   those slots, and honouring them would drop the pages that slide into it --
+			   the batch would come out non-contiguous instead of moving along by one.  */
+			for (int idx = m_idx; (int)picks.size () < want; ) {
+				idx = next_file_after (idx);
+				if (idx == m_idx)
+					break;	/* the directory holds fewer files than a full batch */
+				picks.push_back (idx);
+			}
+		} else {
+			/* Everything in the directory that is not already on screen, then want
+			   of them drawn without replacement -- a partial Fisher-Yates.  */
+			/* Same reasoning as the sequential branch above: whatever sits in the slots
+			   now belongs to the batch being replaced, so only the new main image is
+			   out of reach.  Honouring is_shown() here would exclude last slide's
+			   companions too and shrink the pool every tick until batches came out
+			   nearly empty -- or pick_random_main() below found nothing left to show. */
+			std::vector<int> pool;
+			for (size_t i = 0; i < m_model.vec.size (); i++) {
+				if (!m_model.vec[i].isdir && (int)i != m_idx)
+					pool.push_back ((int)i);
+			}
+			auto &rng = *QRandomGenerator::global ();
+			for (int n = 0; n < want && n < (int)pool.size (); n++) {
+				int j = n + rng.bounded ((int)pool.size () - n);
+				std::swap (pool[n], pool[j]);
+				picks.push_back (pool[n]);
+			}
+		}
+	}
+
+
+	for (int k = 0; k < MAX_EXTRA; k++) {
+		int idx = k < (int)picks.size () ? picks[k] : -1;
+		if (m_extra_idx[k] != idx) {
+			/* A different image, so nothing cached belongs in this slot any more.  */
+			m_extra_img[k] = QImage ();
+			m_extra_rect[k] = QRect ();
+			/* The evicted page has left the screen for good: hand it to the LRU
+			   so that memory gets freed.  */
+			if (m_extra_idx[k] != -1 && is_file_at (m_extra_idx[k])
+			    && m_extra_idx[k] != m_idx)
+				add_to_lru (m_model.vec[m_extra_idx[k]]);
+		}
+		/* A re-picked page may still sit on the LRU list from an earlier eviction.
+		   It is being shown again, so it must come off: same reason as above --
+		   prune_lru () discards both the decode and any pending render request of
+		   linked entries, which would leave this slot blank for good.  Also keeps
+		   add_to_lru () from ever linking a second time and corrupting the list. */
+		if (idx != -1)
+			m_model.vec[idx].lru_remove ();
+		m_extra_idx[k] = idx;
+	}
+
+	do_layout ();
+}
+
+/* Read the options from the settings. Also called after settings were changed directly.  */
+
+void MainWindow::load_config ()
+{
+	QSettings settings;
+	m_multi_view = settings.value ("mainwin/multi_view", false).toBool ();
+	m_rand_main = settings.value ("mainwin/rand_main", true).toBool ();
+	m_rand_extras = settings.value ("mainwin/rand_extras", true).toBool ();
+
+	/* The toggles live in the Files dock.  Bring them in line with what we just read
+	   without firing the handler that writes these keys back.  */
+	QSignalBlocker bm (ui->multiViewCheck), b1 (ui->randMainCheck), b2 (ui->randExtrasCheck);
+	ui->multiViewCheck->setChecked (m_multi_view);
+	ui->randMainCheck->setChecked (m_rand_main);
+	ui->randExtrasCheck->setChecked (m_rand_extras);
+
+	update_tweaks_available ();
+}
+
+/* The Files-dock controls write straight to QSettings, the way the preferences dialog does,
+   so a change takes effect at once and survives a restart.  */
+
+void MainWindow::update_tweaks_available ()
+{
+	/* This one gets too confusing with multi-image view.  */
+	ui->tweaksPanelWidget->setEnabled (!m_multi_view);
+	/* Extras appear only in multi-image view.  */
+	ui->randExtrasCheck->setEnabled (m_multi_view);
+}
+
+void MainWindow::view_controls_toggled ()
+{
+	QSettings settings;
+	settings.setValue ("mainwin/multi_view", ui->multiViewCheck->isChecked ());
+	settings.setValue ("mainwin/rand_main", ui->randMainCheck->isChecked ());
+	settings.setValue ("mainwin/rand_extras", ui->randExtrasCheck->isChecked ());
+	load_config ();
+	choose_extras ();
+}
+
+
+/* Decide where every shown image goes and hand the whole set to the view.
+
+   Deal with the main image first to size and place it ideally, then optionally
+   fill the remaining space with extra images. This always reduces the remaining
+   space by a rectangle (either at the top or the left). Repeat until we run
+   out of candidates or one of the minimal size conditions triggers.  */
+/* Everything the pass derives from state: order after skip swaps, one rect per slot and the
+   pixmap each keeps.  Touches no member layout state -- commit_layout () is where it becomes
+   real. */
+MainWindow::extra_placement MainWindow::place_extras (QSize vs, double dpr)
+{
+	extra_placement res {};
+
+	/* Logical size of the main image as it was just rendered.  */
+	QSize main_sz = m_qimg.size () / dpr;
+
+	/* Logical size an image occupies at its natural (unscaled) setting.  */
+	auto natural_size = [&] (int i) -> QSize {
+		QSize sz = source_size (m_model.vec[i]);
+		if (sz.isEmpty ())
+			return QSize ();
+		return QSize (qRound (sz.width () * m_free_scale / dpr),
+				      qRound (sz.height () * m_free_scale / dpr));
+	};
+
+	/* What the previous pass committed, for the reuse test below. */
+	int prev_idx[MAX_EXTRA];
+	QImage prev_img[MAX_EXTRA];
+	for (int k = 0; k < MAX_EXTRA; k++) {
+		prev_idx[k] = m_extra_idx[k];
+		prev_img[k] = m_extra_img[k];
+	}
+
+	int scale_idx = ui->scaleComboBox->currentIndex ();
+	bool natural = scale_idx == 0;
+
+	/* One vertical framing rule for every page of an unscaled batch, main included: centred
+	   against the viewport height, anything taller than it pinned to its top edge.  */
+	auto frame_top = [&] (int h) { return qMax (0, (vs.height () - h) / 2); };
+
+	/* Scaled modes keep the main image at the origin: their spare area is sized from it
+	   sitting there.  */
+	res.main_rect = QRect (QPoint (0, natural ? frame_top (main_sz.height ()) : 0), main_sz);
+
+	bool can_skip = m_rand_extras;
+
+	/* Space left beside the main image, used only when scaling.  Unscaled pages go on
+	   one row at their own size and are never shrunk to fit.  */
+	QRect spare;
+	bool spare_inset_x = false;	/* which axis the main image was inset from */
+	if (vs.width () - main_sz.width () >= 64) {
+		spare = QRect (main_sz.width () + MULTI_GAP, 0,
+					   vs.width () - main_sz.width () - MULTI_GAP, vs.height ());
+		spare_inset_x = true;
+	} else if (!natural && vs.height () - main_sz.height () >= 64) {
+		spare = QRect (0, main_sz.height () + MULTI_GAP, vs.width (),
+					   vs.height () - main_sz.height () - MULTI_GAP);
+	}
+
+	/* The area not yet given away: each page takes a strip from one side and leaves a
+	   smaller rectangle behind -- one rectangle, no rows or columns.  */
+	QRect region = spare;
+	const int gap = MULTI_GAP;
+	/* Bookkeeping for the run currently being laid out; re-spaced evenly once it ends.
+	   A change of direction starts a new run.  */
+	int run_k0 = -1;
+	int run_dir = 0;	/* 0 none, 1 down, 2 right */
+	int run_o0 = 0;		/* trailing edge of whatever precedes the run */
+	int run_s0 = 0;		/* region.size () along the run, plus that leading gap */
+	int last_k = -1;
+	int last_dir = 0;
+
+	/* Skip replacement: candidates come off the tail, emptied to -1 as they move in.  */
+	int tail = -1;
+	for (int k = MAX_EXTRA; k-- > 0;)
+		if (m_extra_idx[k] != -1) {
+			if (tail == -1)
+				tail = k;
+		} else
+			assert (tail == -1);
+
+	/* Skips reorder slots locally; the owners only become member state at commit. */
+	int work[MAX_EXTRA];
+	for (int k = 0; k < MAX_EXTRA; k++)
+		work[k] = m_extra_idx[k];
+
+	for (int k = 0; k < MAX_EXTRA;) {
+		if (!region.isValid () || region.width () < 64 || region.height () < 64) {
+			break;
+		}
+		int idx = work[k];
+		if (idx == -1 || !is_file_at (idx))
+		{
+			break;
+		}
+		auto &entry = m_model.vec[idx];
+
+		QRect at;
+		/* Which side of the region the page is taken from.  */
+		bool chop_left;
+
+		if (natural) {
+			/* Unscaled: own size, run out left-to-right by the same strip removal as
+			   the scaled path.  */
+			QSize nat = natural_size (idx);
+			if (nat.isEmpty ()) {
+				k++;	/* nothing to place: move on to the next slot */
+				continue;
+			}
+			if (nat.width () > region.width ()) {
+				break;
+			}
+			at = QRect (region.topLeft (), nat);
+			chop_left = true;
+		} else {
+			QSize want = size_for_image (entry, true, region.size ()) / dpr;
+			if (want.isEmpty ()) {
+				k++;
+				continue;
+			}
+			want = want.boundedTo (region.size ());
+			if (want.isEmpty ()) {
+				k++;
+				continue;
+			}
+
+			/* A fitted page fully spans its region in one direction, so removing exactly
+			   that strip consumes it and nothing else -- the leftover stays a plain
+			   rectangle.  */
+			chop_left = want.height () >= region.height ();
+
+			/* Compare the size we'd give it to both its original size and to the size it
+			   would have as the main image. Stop (or skip) if it would be getting too small.  */
+			QSize as_main = size_for_image (entry, false, vs) / dpr;
+			double am = std::max( 1.0, as_main.width () * (double)as_main.height () );
+			double here = want.width () * (double)want.height ();
+			/* Source pixels rather than natural_size (), which applies m_free_scale; that belongs
+			   to the unscaled setting only and would make this test mean something else here.  */
+			QSize src_sz = source_size (entry) / dpr;
+			double src = std::max( 1.0, src_sz.width() * (double)src_sz.height() );
+			bool near_natural = here * 100.0 >= src * MULTI_NAT_PCT;
+			bool near_main = here * 100.0 >= am * MULTI_MIN_PCT;
+			if (!near_natural && !near_main) {
+				if (tail > k)
+					assert( work[tail] != -1);
+
+				if (can_skip && tail > k) {
+					work[k] = work[tail];
+					work[tail] = -1;
+					tail--;
+					continue;
+				}
+				break;
+			}
+
+			at = QRect (region.topLeft (), want);
+		}
+
+		/* Across its direction of travel: unscaled pages take the batch's framing rule, main
+		   included.  Scaled ones centre inside their own strip instead -- the region shrinks as a
+		   run progresses, so after a page or two the main image's midline no longer bears on it.
+		   (An unscaled batch always sits beside the main image; spare_inset_x guards that.) */
+		if (natural && spare_inset_x)
+			at.moveTop (frame_top (at.height ()));
+		else if (chop_left)
+			at.moveTop (region.y () + qMax (0, (region.height () - at.height ()) / 2));
+		else
+			at.moveLeft (region.x () + qMax (0, (region.width () - at.width ()) / 2));
+
+		/* Reuse is pure size identity -- the same test rescale_extra () applies before it
+		   accepts a pixmap: every setting that shapes the render (scale mode, free scale,
+		   dpr) changes the requested target, so equal size means an identical request.
+		   Position is irrelevant to a pixmap; rot/mirror/cspace are re-checked when the slot
+		   fetches its image. */
+		QSize want_sz = image_render_size (m_model.vec[idx], scale_idx, m_free_scale,
+						     at.size (), dpr);
+		bool reuse = prev_idx[k] == idx && !prev_img[k].isNull ()
+			    && want_sz == QSize (prev_img[k].width (), prev_img[k].height ());
+
+		res.rect [k] = at;
+		if (reuse)
+			res.img[k] = prev_img[k];
+
+		last_k = k;
+		last_dir = chop_left ? 2 : 1;
+		if (run_k0 < 0 || run_dir != last_dir) {
+			run_k0 = k;
+			run_dir = last_dir;
+			/* Anchor on the trailing edge of whatever precedes the batch -- previous page,
+			   or the main image where this axis starts at its inset edge -- gap included, so
+			   all gaps come out equal instead of the leading one carrying the whole leftover.
+			   Region origin minus the gap is that trailing edge: every strip removal moves
+			   it and carries the gap.  */
+			bool lead = chop_left ? (region.x () != spare.x () || spare_inset_x)
+						 : (region.y () != spare.y () || !spare_inset_x);
+			int o0 = chop_left ? region.x () : region.y ();
+			run_o0 = lead ? o0 - gap : o0;
+			run_s0 = (chop_left ? region.width () : region.height ()) + (lead ? gap : 0);
+		}
+
+		/* Remove the strip the page spans, plus the gap, and carry on with what is
+		   left.  The gap only ever lands between two pages: the first one sits flush
+		   against the main image, because the region was inset once at the start.  */
+		if (chop_left)
+			region = QRect (region.x () + at.width () + gap, region.y (),
+							region.width () - at.width () - gap, region.height ());
+		else
+			region = QRect (region.x (), region.y () + at.height () + gap, region.width (),
+							region.height () - at.height () - gap);
+		k++;
+	}
+	/* Re-space the final run evenly over its span: n pages leave spare_along for the gaps
+	   around and between them.  Only travel direction moves; each page's perpendicular
+	   position was settled when it was placed.
+
+	   AlignCenter interferes only when content falls short of the far viewport edge along this
+	   axis, since it centres the widget as a whole -- hence the bounding-box test against
+	   everything placed:
+
+	   - Reaches: nothing shifts, gaps show exactly as computed, and the slack past the last
+	     page is a real margin at the viewport edge.  n+1 shares make every gap alike, integer
+	     remainder piled into the trailing one.
+
+	   - Falls short: that leftover t splits under centring into two outer margins of t/2 while
+	     inner gaps keep their size; matching them needs t worth twice a gap, so n+2 shares --
+	     which land t at exactly 2g and every visible border at g.  */
+	if (run_k0 >= 0 && last_k >= run_k0) {
+		int n = last_k - run_k0 + 1;
+		int taken = 0;
+		for (int k = run_k0; k <= last_k; k++)
+			if (res.order[k] != -1)
+				taken += run_dir == 2 ? res.rect[k].width ()
+									  : res.rect[k].height ();
+		QRect box = res.main_rect;
+		for (int k = 0; k < MAX_EXTRA; k++)
+			if (res.order[k] != -1)
+				box = box.united (res.rect[k]);
+		bool reaches = run_dir == 2 ? box.width () >= vs.width ()
+								: box.height () >= vs.height ();
+		int spare_along = run_s0 - taken;
+		int g = spare_along / (n + 1 + (reaches ? 0 : 1));
+		if (g > 0) {
+			int at = run_o0 + g;
+			for (int k = run_k0; k <= last_k; k++) {
+				if (res.order[k] == -1)
+					continue;
+				QRect &r = res.rect[k];
+				int span = run_dir == 2 ? r.width () : r.height ();
+				if (run_dir == 2)
+					r.moveLeft (at);
+				else
+					r.moveTop (at);
+				at += span + g;
+			}
+		}
+	}
+	for (int k = 0; k < MAX_EXTRA; k++)
+		res.order[k] = work[k];
+
+	return res;
+}
+
+/* The single point where a placement becomes member state: every slot is written wholesale,
+   so nothing from an earlier pass can survive into the paint below.  A placed slot without a
+   pixmap gets its render requested here, for exactly the rect it will display. */
+void MainWindow::commit_layout (const extra_placement &p)
+{
+	/* restart_render () pops the queue back-first, so enqueue downward and let slot 0 -- the
+	   largest page of the batch -- reach it first; the main image jumps ahead via its own
+	   rotate-to-back. */
+	for (int k = MAX_EXTRA - 1; k >= 0; k--) {
+		m_extra_idx[k] = p.order [k];
+		m_extra_rect[k] = p.rect[k];
+		m_extra_img[k] = p.img[k];
+		if (!p.rect[k].isEmpty () && p.img[k].isNull ())
+			enqueue_render (p.order [k], false, true, p.rect[k].size ());
+	}
+}
+
+void MainWindow::do_layout ()
+{
+	double dpr = devicePixelRatio ();
+	QSize vs = ui->scrollArea->viewport ()->size ();
+
+	if (m_idx == -1 || m_qimg.isNull ()) {
+		for (int k = 0; k < MAX_EXTRA; k++) {
+			m_extra_rect[k] = QRect ();
+			m_extra_img[k] = QImage ();
+		}
+		ui->imageView->clear ();
+		return;
+	}
+
+	if (!m_multi_view) {
+		QSize main_sz = m_qimg.size () / dpr;
+		std::vector<placed_image> placed ({ { main_image_for_layout (),
+						  QRect (QPoint (0, 0), main_sz) } });
+		for (int k = 0; k < MAX_EXTRA; k++) {
+			m_extra_rect[k] = QRect ();
+			m_extra_img[k] = QImage ();
+		}
+		ui->imageView->set_images (placed);
+		ui->imageView->resize (main_sz);
+		return;
+	}
+
+	extra_placement p = place_extras (vs, dpr);
+
+	commit_layout (p);
+
+	std::vector<placed_image> placed;
+	placed.push_back ({ main_image_for_layout (), p.main_rect });
+
+	/* Paint whatever we already have for the extras.  An extra whose render has not come
+	   back yet is simply omitted for now; slot_render_complete brings it in.  */
+	for (int k = 0; k < MAX_EXTRA; k++) {
+		if (m_extra_idx[k] == -1 || m_extra_img[k].isNull ())
+			continue;
+		QSize esz = m_extra_img[k].size () / dpr;
+		if (esz.isEmpty ())
+			continue;
+		QRect at = m_extra_rect[k];
+		/* Hard guarantee against overlap: the view draws at the pixmap's own size, so a
+		   pixmap left over from a previous scale mode must not be drawn until it has been
+		   re-rendered for the rect it now occupies.  */
+		if (esz.width () > at.width () || esz.height () > at.height ()) {
+			continue;
+		}
+		placed.push_back ({ m_extra_img[k], at });
+	}
+
+	ui->imageView->set_images (placed);
+	QSize total = placed.empty () ? QSize () : placed[0].rect.size ();
+	for (auto &p: placed) {
+		QPoint br = p.rect.bottomRight ();
+		total = total.expandedTo (QSize (br.x (), br.y ()));
+	}
+	/* AlignCenter centres a widget smaller than the viewport, sliding every page below where
+	   place_extras () put it -- which undoes unscaled mode's viewport centring.  Padding to
+	   the viewport height when short makes the computed positions the visible ones. */
+	if (m_multi_view && ui->scaleComboBox->currentIndex () == 0
+	    && total.height () < vs.height ())
+		total.setHeight (vs.height ());
+	ui->imageView->resize (total);
+}
+
 
 void MainWindow::scale_changed (int idx)
 {
@@ -879,6 +1590,7 @@ void MainWindow::scale_changed (int idx)
 		ui->scaleComboBox->setCurrentIndex (idx);
 	}
 //	printf ("scale changed %d\n", idx);
+
 	rescale_current ();
 }
 
@@ -992,6 +1704,7 @@ bool MainWindow::switch_to (int idx)
 
 	m_idx = idx;
 	stop_animation ();
+
 	enable_file_actions (idx != -1);
 
 	auto &entry = m_model.vec[m_idx];
@@ -1018,6 +1731,7 @@ bool MainWindow::switch_to (int idx)
 	setWindowTitle (QString (PACKAGE) + " (experiment): " + n);
 //	printf ("switch_to\n");
 	rescale_current ();
+	choose_extras ();
 	/* After rescale_current, so the first frame is scaled against a fresh m_qimg.  */
 	start_animation (idx);
 	QScrollBar *hsb = ui->scrollArea->horizontalScrollBar ();
@@ -1128,10 +1842,11 @@ void MainWindow::next_image (bool)
 		if (switch_to (next))
 			break;
 	}
+	// Prefetch for faster display when cycling through images.
 	if (next + 1 < m_model.vec.size ()) {
 		next++;
 		add_to_lru (m_model.vec[next]);
-		enqueue_render (next, false, true);
+		enqueue_render (next, false, true, viewport_size ());
 	}
 }
 
@@ -1148,12 +1863,13 @@ void MainWindow::prev_image (bool)
 		if (switch_to (prev))
 			break;
 	}
+	// Prefetch for faster display when cycling through images.
 	if (prev > 0) {
 		prev--;
 		if (m_model.vec[prev].isdir)
 			return;
 		add_to_lru (m_model.vec[prev]);
-		enqueue_render (prev, false, true);
+		enqueue_render (prev, false, true, viewport_size ());
 	}
 }
 
@@ -1162,22 +1878,20 @@ void MainWindow::slide_elapsed ()
 	if (!m_sliding)
 		return;
 
-	if (m_next_slide != -1)
-		switch_to (m_next_slide);
-
-	int count = m_model.vec.size () - m_first_file_idx;
-	if (count > 1) {
-		for (int i = 0; i < 20; i++) {
-			int new_idx = m_first_file_idx + QRandomGenerator::global ()->generate () % count;
-			if (!load (new_idx).isEmpty ()) {
-				enqueue_render (new_idx);
-				restart_render ();
-				m_next_slide = new_idx;
-				break;
-			}
-		}
+	/* One tick: choose the next main image, then let switch_to () bring its batch along.
+	   Nothing here loads, decodes or lays anything out itself -- it only says which image
+	   comes next, so there is exactly one place where a slide show can differ from browsing.  */
+	int next = -1;
+	if (is_file_at (m_idx)) {
+		next = m_rand_main ? pick_random_main () : next_file_after (m_idx);
 	}
 
+	if (next != -1 && next != m_idx && !switch_to (next))
+		next = -1;
+
+	/* Whatever happened -- a pick, a single-file directory, a load that failed -- the show
+	   carries on running.  */
+	restart_render ();
 	m_slide_timer.start (ui->slideTimeSpinBox->value ());
 }
 
@@ -1186,6 +1900,7 @@ void MainWindow::start_slideshow (bool)
 	if (!m_sliding)
 	{
 		m_state_before_slide = windowState ();
+		wait_for_settled (true);
 		setWindowState (Qt::WindowFullScreen);
 	}
 	m_sliding = true;
@@ -1196,12 +1911,71 @@ void MainWindow::start_slideshow (bool)
 void MainWindow::stop (bool)
 {
 	m_sliding = false;
+	/* Coming back out of fullscreen makes the same two-step transition in reverse, so it is
+	   held off in exactly the same way.  */
+	wait_for_settled (false);
 	setWindowState (m_state_before_slide);
 	m_slide_timer.stop ();
 }
 
+/* Mark a window-state change as under way and lay out again once it has finished.
+
+   The WM does not swap straight from maximized to fullscreen: the window is first put back
+   at its restored size and then re-mapped covering everything, so there are two geometries to
+   see.  Laying out for the first of them means rendering a whole batch -- possibly six pages,
+   each re-rendered because every rect just changed -- at a size that is already wrong, and only
+   throwing it away a frame later.  Holding off until the state settles is what stops the
+   intermediate geometry ever being laid out for.
+
+   The timer is the safety net: if the WM never reports the change we asked for (a compositor
+   refusing fullscreen, an unmanaged window) then holding forever would leave the batch at a
+   stale size with no way to recover except resizing by hand.  */
+void MainWindow::wait_for_settled (bool fullscreen)
+{
+	m_want_fullscreen = fullscreen;
+	if (state_settled ())
+		/* Nothing for the WM to do -- already fullscreen, or stopping from a plain window. */
+		return;
+	m_settling = true;
+	m_settle_timer.stop ();
+	m_settle_timer.start (500);
+}
+
+/* Has the state we asked for arrived?  Intermediate geometries report neither, so this is only
+   ever false while there is something to wait for.  */
+bool MainWindow::state_settled () const
+{
+	const bool full = windowState ().testFlag (Qt::WindowFullScreen);
+	return m_want_fullscreen ? full : !full;
+}
+
+/* One event, one question: did the change we asked for land?  Qt reports every state change,
+   including the ones that are not ours, so anything else is ignored rather than treated as an
+   answer.  Whatever is queued up meanwhile gets laid out here and once, at the real size.  */
+void MainWindow::changeEvent (QEvent *e)
+{
+	QMainWindow::changeEvent (e);
+	if (!m_settling || e->type () != QEvent::WindowStateChange)
+		return;
+
+	if (!state_settled ())
+		return;
+
+	m_settling = false;
+	m_settle_timer.stop ();
+	perform_resizes ();
+}
+
 void MainWindow::perform_resizes ()
 {
+	/* rescale_current () returns early when there is nothing to re-render -- scaling off, or render
+	   already the right size -- and do_layout () then never runs.  Enlarging a rect alone is
+	   enough to invalidate a cached page (see do_layout), so the layout has to happen whatever
+	   the rescale decided.  */
+	if (m_settling) {
+		return;
+	}
+
 	rescale_current ();
 }
 
@@ -1251,7 +2025,7 @@ void MainWindow::update_adjustments ()
 	entry.tweaks.cspace_idx = ui->cspaceComboBox->currentIndex ();
 
 	send_tweaks_to_db (entry);
-	enqueue_render (m_idx, true);
+	enqueue_render (m_idx, true, false, viewport_size ());
 }
 
 void MainWindow::do_autoblack (bool)
@@ -1322,7 +2096,7 @@ void MainWindow::do_paste (const img_tweaks &source)
 	update_tweaks_ui (entry);
 	if (changed) {
 		send_tweaks_to_db (entry);
-		enqueue_render (m_idx, true);
+		enqueue_render (m_idx, true, false, viewport_size ());
 	}
 }
 
@@ -1339,7 +2113,7 @@ void MainWindow::clear_wb (bool)
 	update_wbcol_button (Qt::white);
 	entry.tweaks.white = Qt::white;
 	send_tweaks_to_db (entry);
-	enqueue_render (m_idx, true);
+	enqueue_render (m_idx, true, false, viewport_size ());
 }
 
 void MainWindow::choose_wb_color (bool)
@@ -1360,12 +2134,12 @@ void MainWindow::choose_wb_color (bool)
 		 [this, &entry] (QColor c)
 		 {
 			 entry.tweaks.white = srgb_to_linear (c);
-			 enqueue_render (m_idx, true);
+			 enqueue_render (m_idx, true, false, viewport_size ());
 			 restart_render ();
 		 });
 	if (!dlg.exec ()) {
 		entry.tweaks.white = oldc;
-		enqueue_render (m_idx, true);
+		enqueue_render (m_idx, true, false, viewport_size ());
 		restart_render ();
 	} else {
 		update_wbcol_button (entry.tweaks.white);
@@ -1389,7 +2163,7 @@ void MainWindow::clear_black (bool)
 		ui->blackSlider->setValue (0);
 	}
 	send_tweaks_to_db (entry);
-	enqueue_render (m_idx, true);
+	enqueue_render (m_idx, true, false, viewport_size ());
 }
 
 void MainWindow::clear_brightness (bool)
@@ -1408,7 +2182,7 @@ void MainWindow::clear_brightness (bool)
 		ui->brightSlider->setValue (0);
 	}
 	send_tweaks_to_db (entry);
-	enqueue_render (m_idx, true);
+	enqueue_render (m_idx, true, false, viewport_size ());
 }
 
 void MainWindow::clear_gamma (bool)
@@ -1427,7 +2201,7 @@ void MainWindow::clear_gamma (bool)
 		ui->gammaSlider->setValue (0);
 	}
 	send_tweaks_to_db (entry);
-	enqueue_render (m_idx, true);
+	enqueue_render (m_idx, true, false, viewport_size ());
 }
 
 void MainWindow::clear_sat (bool)
@@ -1446,7 +2220,7 @@ void MainWindow::clear_sat (bool)
 		ui->satSlider->setValue (0);
 	}
 	send_tweaks_to_db (entry);
-	enqueue_render (m_idx, true);
+	enqueue_render (m_idx, true, false, viewport_size ());
 }
 
 void MainWindow::clear_cspace (bool)
@@ -1465,7 +2239,7 @@ void MainWindow::clear_cspace (bool)
 		ui->cspaceComboBox->setCurrentIndex (0);
 	}
 	send_tweaks_to_db (entry);
-	enqueue_render (m_idx, true);
+	enqueue_render (m_idx, true, false, viewport_size ());
 }
 
 void MainWindow::keyPressEvent (QKeyEvent *e)
@@ -1559,7 +2333,12 @@ void MainWindow::prefs ()
 {
 	PrefsDialog dlg (this);
 	if (dlg.exec ()) {
+		/* The dialog writes straight to QSettings, so re-read them here too.  Without
+		   this the multi-image options (and max_shown / min_pct) stayed stale until
+		   the next restart, which made the new checkboxes look broken.  */
 		update_background ();
+		load_config ();
+		do_layout ();
 	}
 }
 
@@ -1568,6 +2347,18 @@ void MainWindow::perform_setup ()
 {
 	m_resize_timer.setSingleShot (true);
 	connect (&m_resize_timer, &QTimer::timeout, this, &MainWindow::perform_resizes);
+
+	/* If the state never settles -- a compositor that ignores the request, a window manager that
+	   reports nothing -- give up waiting and lay out anyway.  Half a second is long enough for
+	   every WM transition to have been reported and short enough not to be noticed as a pause,
+	   and the layout it performs then replaces whatever stale one the slide show started from. */
+	m_settle_timer.setSingleShot (true);
+	connect (&m_settle_timer, &QTimer::timeout, [this] () {
+		if (!m_settling)
+			return;
+		m_settling = false;
+		perform_resizes ();
+	});
 
 	for (int i = 0; i < m_model.vec.size (); i++)
 		if (!m_model.vec[i].isdir) {
@@ -1579,6 +2370,11 @@ void MainWindow::perform_setup ()
 MainWindow::MainWindow (const QStringList &files)
 	: ui (new Ui::MainWindow), m_db (QSqlDatabase::database (PACKAGE))
 {
+	/* No slot shows anything yet.  int members start indeterminate, and do_layout () may
+	   run on a resize before the first switch_to (); it must not mistake such garbage for
+	   an occupied slot holding some file index. */
+	m_extra_idx.fill (-1);
+
 	ui->setupUi (this);
 
 	ui->action_ShowMenubar->setChecked (true);
@@ -1622,6 +2418,16 @@ MainWindow::MainWindow (const QStringList &files)
 	m_db_timer.setInterval (3000);
 	connect (&m_db_timer, &QTimer::timeout, this, &MainWindow::sync_to_db);
 
+	/* Multi-image options.  Must come before anything that lays images out.  */
+	load_config ();
+
+	connect (ui->multiViewCheck, &QCheckBox::toggled,
+		 this, &MainWindow::view_controls_toggled);
+	connect (ui->randMainCheck, &QCheckBox::toggled,
+		 this, &MainWindow::view_controls_toggled);
+	connect (ui->randExtrasCheck, &QCheckBox::toggled,
+		 this, &MainWindow::view_controls_toggled);
+
 	connect (ui->scrollArea, &SizeScrollArea::resized, [this] () { m_resize_timer.start (10); });
 
 	connect (ui->scrollArea, &SizeScrollArea::mouse_event, this, &MainWindow::image_mouse_event);
@@ -1636,6 +2442,7 @@ MainWindow::MainWindow (const QStringList &files)
 	connect (ui->action_Next, &QAction::triggered, this, &MainWindow::next_image);
 	connect (ui->action_Prev, &QAction::triggered, this, &MainWindow::prev_image);
 	connect (ui->action_Slideshow, &QAction::triggered, this, &MainWindow::start_slideshow);
+
 	connect (ui->action_Stop, &QAction::triggered, this, &MainWindow::stop);
 
 	connect (ui->action_ShowMenubar, &QAction::toggled, [&] (bool v) { menuBar ()->setVisible (v); });

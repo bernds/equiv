@@ -44,6 +44,11 @@ Equiv is mostly controlled through keyboard shortcuts.
 - Ctrl-'c' and Ctrl-'v' to copy and paste image tweaks, where the copy
   always includes the full set, and the information to be pasted is
   controllable by check boxes in the tuning pane.
+- You can select whether to show a single image or try to fit more
+  than one on the screen. Showing multiple is useful for document
+  pages, for example. Tweaks are enabled only in single-image mode.
+  You can double click on one of the "extras" to make it the current
+  image.
 
 ## Future plans
 
