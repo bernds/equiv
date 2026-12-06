@@ -25,6 +25,7 @@
 #include <QRunnable>
 #include <QThreadPool>
 #include <QElapsedTimer>
+#include <QMovie>
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QRegularExpression>
@@ -351,6 +352,7 @@ void MainWindow::discard_entries ()
 	bool_changer bc (m_inhibit_updates, true);
 
 	m_idx = -1;
+	stop_animation ();
 	enable_file_actions (false);
 	m_next_slide = -1;
 	m_qimg = QImage();
@@ -741,6 +743,127 @@ void MainWindow::rescale_current ()
 		ui->imageView->set_image (img);
 		m_qimg = img;
 	}
+	/* The animation frame was scaled against the previous m_qimg.  Redo it at the new
+	   size before laying out, so do_layout sees a frame matching main_sz.  This covers
+	   window resizes, scale-mode changes and the async render completing.  */
+	if (m_movie && !m_anim_frame.isNull ())
+		slot_movie_frame ();
+}
+
+/* ---------------- Animated GIFs ----------------
+
+   One QMovie, owned by MainWindow and bound to m_idx.  It lives on the GUI thread and
+   never goes near the render pipeline: a GIF plays in its own colours, with no white
+   balance, gamma, saturation or linearisation applied per frame.  Those tweaks exist for
+   scanned pages, and the renderer's per-pixel min/max walk cannot run at frame rate
+   anyway.  Paused, or animation disabled, a GIF simply shows its first frame - which is
+   what img::on_disk holds - so there is no special-case painting anywhere.  */
+
+bool MainWindow::is_animated (const QString &path)
+{
+	auto it = m_anim_cache.constFind (path);
+	if (it != m_anim_cache.constEnd ())
+		return *it;
+
+	/* frameCount () parses the header rather than the pixels, and is the only reliable
+	   way to tell a still GIF from an animated one - the file suffix is wrong in both
+	   directions.  A QMovie that turns out to be static is discarded immediately.  */
+	bool anim = false;
+	{
+		QMovie probe (path);
+		anim = probe.isValid () && probe.frameCount () > 1;
+	}
+	m_anim_cache.insert (path, anim);
+	return anim;
+}
+
+void MainWindow::start_animation (int idx)
+{
+	stop_animation ();
+
+	if (idx == -1 || !m_animate_gifs || idx >= (int)m_model.vec.size ())
+		return;
+
+	auto &entry = m_model.vec[idx];
+	if (entry.isdir)
+		return;
+
+	QString path = entry.path ();
+	if (!is_animated (path))
+		return;
+
+	QMovie *m = new QMovie (path, QByteArray (), this);
+	if (!m->isValid () || m->frameCount () <= 1) {
+		delete m;
+		return;
+	}
+
+	/* CacheAll is far cheaper per frame but costs roughly frameCount x w x h x 4 bytes.
+	   A 129-frame 412x303 GIF measured ~64 MB fully cached, which is too much to sit
+	   alongside the LRU, so estimate up front and fall back to decoding per frame.  */
+	QSize fsz = m->currentImage ().size ();
+	qint64 est = (qint64)m->frameCount () * fsz.width () * fsz.height () * 4;
+	m->setCacheMode (est <= 32LL * 1024 * 1024 ? QMovie::CacheAll : QMovie::CacheNone);
+
+	/* Deliberately not calling setLoops (): the GIF's own loop count is what we want,
+	   and QMovie honours it.  (loopCount () reports -1 for infinite in Qt6.)  */
+	m_movie = m;
+	m_movie_idx = idx;
+	m_anim_paused = false;
+	connect (m, &QMovie::frameChanged, this, &MainWindow::slot_movie_frame);
+	m->start ();
+	slot_movie_frame ();
+}
+
+void MainWindow::stop_animation ()
+{
+	if (m_movie) {
+		m_movie->stop ();
+		delete m_movie;
+		m_movie = nullptr;
+	}
+	m_movie_idx = -1;
+
+	if (!m_anim_frame.isNull ()) {
+		m_anim_frame = QImage ();
+		/* Put the poster frame back, or the view keeps showing a stale frame.  */
+		if (m_idx != -1 && !m_qimg.isNull ())
+			ui->imageView->set_image (m_qimg);
+	}
+}
+
+void MainWindow::slot_movie_frame ()
+{
+	if (m_movie == nullptr || m_idx == -1 || m_idx >= (int)m_model.vec.size ())
+		return;
+	if (m_qimg.isNull ())
+		return;
+
+	QImage f = m_movie->currentImage ();
+	if (f.isNull ())
+		return;
+
+	/* Rotation and mirroring are cheap enough to apply per frame and keep the animation
+	   consistent with the poster frame.  The colour tweaks are not - see the note above.  */
+	auto &entry = m_model.vec[m_idx];
+	if (entry.tweaks.rot != 0 || entry.tweaks.mirrored) {
+		QTransform t;
+		t.rotate (entry.tweaks.rot);
+		if (entry.tweaks.mirrored)
+			t.scale (-1, 1);
+		f = f.transformed (t);
+	}
+
+	/* Frames are not guaranteed to match the canvas size - QMovie exposes frameRect ()
+	   precisely because sub-rectangle frames exist.  Scale anything that does not match
+	   into the rect the poster frame was laid out in, so the layout never has to move.
+	   This is what makes the choice of sizing basis non-critical.  */
+	if (f.size () != m_qimg.size ())
+		f = f.scaled (m_qimg.size (), Qt::IgnoreAspectRatio, Qt::FastTransformation);
+	f.setDevicePixelRatio (devicePixelRatio ());
+
+	m_anim_frame = f;
+	ui->imageView->set_image (f);
 }
 
 void MainWindow::scale_changed (int idx)
@@ -868,6 +991,7 @@ bool MainWindow::switch_to (int idx)
 	}
 
 	m_idx = idx;
+	stop_animation ();
 	enable_file_actions (idx != -1);
 
 	auto &entry = m_model.vec[m_idx];
@@ -894,6 +1018,8 @@ bool MainWindow::switch_to (int idx)
 	setWindowTitle (QString (PACKAGE) + " (experiment): " + n);
 //	printf ("switch_to\n");
 	rescale_current ();
+	/* After rescale_current, so the first frame is scaled against a fresh m_qimg.  */
+	start_animation (idx);
 	QScrollBar *hsb = ui->scrollArea->horizontalScrollBar ();
 	QScrollBar *vsb = ui->scrollArea->verticalScrollBar ();
 	hsb->setValue (0);
@@ -985,6 +1111,7 @@ void MainWindow::slot_delete (bool)
 			m_model.removeRows (idx, 1);
 		}
 		m_idx = -1;
+		stop_animation ();
 		update_selection ();
 	} else
 		QMessageBox::warning (this, PACKAGE, tr ("The delete operation failed."));
@@ -1349,6 +1476,31 @@ void MainWindow::keyPressEvent (QKeyEvent *e)
 			menuBar ()->show ();
 			break;
 
+		case Qt::Key_A:
+			/* Toggle animation.  Space and 'b' are already forward/back, so 'a' is the
+			   free mnemonic.  With something playing it pauses/resumes; with nothing
+			   playing it turns GIFs on or off for the ones navigated to next.  */
+			if (m_movie) {
+				m_anim_paused = !m_anim_paused;
+				if (m_anim_paused) {
+					m_movie->stop ();
+					setStatusTip (tr ("Animation paused"));
+				} else {
+					m_movie->start ();
+					slot_movie_frame ();
+					setStatusTip (tr ("Animation playing"));
+				}
+			} else {
+				m_animate_gifs = !m_animate_gifs;
+				if (!m_animate_gifs)
+					stop_animation ();
+				else if (m_idx != -1)
+					start_animation (m_idx);
+				setStatusTip (m_animate_gifs ? tr ("Animated GIFs on")
+									 : tr ("Animated GIFs off"));
+			}
+			break;
+
 		default:
 			break;
 	}
@@ -1385,6 +1537,7 @@ void MainWindow::restore_geometry ()
 
 void MainWindow::closeEvent (QCloseEvent *event)
 {
+	stop_animation ();
 	m_slide_timer.stop ();
 	m_resize_timer.stop ();
 	m_db_timer.stop ();

@@ -10,6 +10,7 @@
 #include <QDialog>
 #include <QSettings>
 #include <QSqlDatabase>
+#include <QHash>
 
 #include "imgentry.h"
 
@@ -46,6 +47,7 @@ namespace Ui
 };
 
 class ClickablePixmap;
+class QMovie;
 class QActionGroup;
 class QKeyEvent;
 
@@ -104,6 +106,21 @@ class MainWindow: public QMainWindow
 	bool m_individual_files = false;
 
 	QImage m_qimg;
+
+	/* Animation.  Exactly one QMovie, owned here and bound to m_idx, so that it stays on
+	   the GUI thread and the render thread never sees it (img is shared with the renderer
+	   under Renderer::mutex, and QMovie is not thread-safe).  m_anim_frame holds the
+	   current frame already scaled to the main image's displayed size, so that
+	   do_layout never has to reason about per-frame sizes - it keeps sizing from
+	   m_qimg and only swaps the pixmap it hands to the view.  */
+	QMovie *m_movie = nullptr;
+	int m_movie_idx = -1;
+	QImage m_anim_frame;
+	bool m_anim_paused = false;
+	bool m_animate_gifs = true;
+	/* Paths known to be animated (or known not to), so that cycling back and forth
+	   through a directory does not re-parse every GIF header on every switch.  */
+	QHash<QString, bool> m_anim_cache;
 
 	// We have several scaling options: unscaled, fit width, and fit window.
 	// However, "unscaled" is only unscaled by default, it actually allows
@@ -199,6 +216,17 @@ class MainWindow: public QMainWindow
 	void load_adjustments (dir_entry &);
 	QSize size_for_image (const dir_entry &, bool);
 	void rescale_current ();
+
+	/* Animated GIF support.  start/stop are called from switch_to and from the two
+	   places that reset m_idx to -1.  The frame is fetched by slot_movie_frame, which
+	   is driven by QMovie's own timer via frameChanged - there is no second timer.  */
+	void start_animation (int idx);
+	void stop_animation ();
+	void slot_movie_frame ();
+	bool is_animated (const QString &path);
+	/* The main image as it should appear right now: the current animation frame if one
+	   is playing, otherwise the still poster frame.  */
+	const QImage &main_image_for_layout () const { return m_anim_frame.isNull () ? m_qimg : m_anim_frame; }
 	bool switch_to (int idx);
 
 	void send_tweaks_to_db (const dir_entry &);
