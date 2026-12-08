@@ -359,6 +359,10 @@ void MainWindow::discard_entries ()
 	m_resize_timer.stop ();
 	m_sliding = false;
 	m_lru = nullptr;
+	/* The model is about to be replaced, so slot contents no longer index into it.  */
+	m_extra_idx.fill (-1);
+	m_extra_img.fill (QImage ());
+	m_extra_rect.fill (QRect ());
 	m_queue.clear ();
 	m_model.reset ();
 }
