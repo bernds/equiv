@@ -76,13 +76,16 @@ void Renderer::slot_render (int idx, int gen, img *e, img_tweaks *tw, int w, int
 			long count = (long)sz.width () * (long)sz.height ();
 			int maxr = 1, maxg = 1, maxb = 1;
 			int minr = 65535, ming = 65535, minb = 65535, mina = 65535;
+			/* Red first, matching the adjust loop below: little-endian RGBA64 keeps red in
+			   the low word, and crossing that here pairs each white-balance gain with the
+			   wrong channel's maximum in the highlight limits. */
 			for (long i = 0; i < count; i++) {
 				uint64_t v = *bits;
-				int b = v & 65535;
+				int r = v & 65535;
 				v >>= 16;
 				int g = v & 65535;
 				v >>= 16;
-				int r = v & 65535;
+				int b = v & 65535;
 
 				maxr = std::max (r, maxr);
 				maxg = std::max (g, maxg);
