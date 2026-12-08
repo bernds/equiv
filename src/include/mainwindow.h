@@ -70,6 +70,11 @@ public:
 
 	std::atomic<bool> abort_render { false };
 
+	/* Adjustment lookup tables filled by slot_render: per-channel WB/levels, then gamma,
+	   each over exactly the integers 0..65535. */
+	uint16_t m_aff_lut[3][65536];
+	uint16_t m_gam_lut[65536];
+
 	void do_render ();
 	void slot_render (int idx, int gen, img *, img_tweaks *, int w, int h, bool);
 signals:

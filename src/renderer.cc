@@ -135,6 +135,22 @@ void Renderer::slot_render (int idx, int gen, img *e, img_tweaks *tw, int w, int
 				// printf ("black %d max %d %d %d scales: %f %f %f limit: %f\n", (int)black, e->l_maxr, e->l_maxg, e->l_maxb, fr, fg, fb, limit);
 				scale *= limit;
 				black *= scale;
+
+				/* The WB/levels stage is affine per channel and gamma unary, both over exactly the integers
+				   0..65535, so tables built with these same expressions are bit-identical to the inline maths.
+				   Building costs a couple of ms (gamma alone is 64K pow calls), so only pages from about
+				   128k pixels up take this path; below that the inline loop wins.  */
+				bool use_lut = count >= (1L << 17);
+				if (use_lut) {
+					const double gains[3] = { fr, fg, fb };
+					for (int c = 0; c < 3; c++)
+						for (int i = 0; i < 65536; i++)
+							m_aff_lut[c][i] = std::clamp ((int)(i * gains[c] * scale - black), 0, 65535);
+					if (gammaval != 1)
+						for (int i = 0; i < 65536; i++)
+							m_gam_lut[i] = (uint16_t)(pow (i / 65535., gammaval) * 65535);
+				}
+
 				for (long i = 0; i < count; i++) {
 					uint64_t v = *bits;
 					int r = v & 65535;
@@ -143,9 +159,15 @@ void Renderer::slot_render (int idx, int gen, img *e, img_tweaks *tw, int w, int
 					v >>= 16;
 					int b = v & 65535;
 					v >>= 16;
-					r = std::clamp ((int)(r * fr * scale - black), 0, 65535);
-					g = std::clamp ((int)(g * fg * scale - black), 0, 65535);
-					b = std::clamp ((int)(b * fb * scale - black), 0, 65535);
+					if (use_lut) {
+						r = m_aff_lut[0][r];
+						g = m_aff_lut[1][g];
+						b = m_aff_lut[2][b];
+					} else {
+						r = std::clamp ((int)(r * fr * scale - black), 0, 65535);
+						g = std::clamp ((int)(g * fg * scale - black), 0, 65535);
+						b = std::clamp ((int)(b * fb * scale - black), 0, 65535);
+					}
 
 					if (satval != 0) {
 						int lumi = r * l_factor_r + g * l_factor_g + b * l_factor_b;
@@ -154,9 +176,15 @@ void Renderer::slot_render (int idx, int gen, img *e, img_tweaks *tw, int w, int
 						b = std::clamp ((int)(b + satval * (lumi - b)), 0, 65535);
 					}
 					if (gammaval != 1) {
-						r = pow (r / 65535., gammaval) * 65535;
-						g = pow (g / 65535., gammaval) * 65535;
-						b = pow (b / 65535., gammaval) * 65535;
+						if (use_lut) {
+							r = m_gam_lut[r];
+							g = m_gam_lut[g];
+							b = m_gam_lut[b];
+						} else {
+							r = pow (r / 65535., gammaval) * 65535;
+							g = pow (g / 65535., gammaval) * 65535;
+							b = pow (b / 65535., gammaval) * 65535;
+						}
 					}
 					v <<= 32;
 					v |= b << 16;
