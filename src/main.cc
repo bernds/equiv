@@ -1968,11 +1968,8 @@ void MainWindow::changeEvent (QEvent *e)
 
 void MainWindow::perform_resizes ()
 {
-	/* rescale_current () returns early when there is nothing to re-render -- scaling off, or render
-	   already the right size -- and do_layout () then never runs.  Enlarging a rect alone is
-	   enough to invalidate a cached page (see do_layout), so the layout has to happen whatever
-	   the rescale decided.  */
 	if (m_settling) {
+		/* Postpone until we either have new geometry or the timer goes off.  */
 		return;
 	}
 
